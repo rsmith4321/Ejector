@@ -14,6 +14,7 @@ final class AirDropInboxModel: ObservableObject {
         case off, watching
         case needsAccess(URL)        // macOS refused access to Downloads or the destination
         case destinationMissing(URL) // for example an unplugged drive
+        case destinationChanged(URL)
         case standaloneRunning       // the old Automatic HEIC to JPEG app is still handling AirDrops
     }
 
@@ -27,6 +28,7 @@ final class AirDropInboxModel: ObservableObject {
         static let enabled = "airDropInbox.enabled"
         static let useDestination = "airDropInbox.useDestination"
         static let destinationPath = "airDropInbox.destinationPath"
+        static let destinationIdentity = "airDropInbox.destinationIdentity"
         static let convert = "airDropInbox.convertHEIC"
         static let originals = "airDropInbox.originals"
         static let quality = "airDropInbox.jpegQuality"
@@ -42,13 +44,13 @@ final class AirDropInboxModel: ObservableObject {
 
     // MARK: Settings
 
-    @Published var enabled: Bool { didSet { defaults.set(enabled, forKey: Key.enabled) } }
-    @Published var useDestination: Bool { didSet { defaults.set(useDestination, forKey: Key.useDestination) } }
-    @Published var destinationPath: String { didSet { defaults.set(destinationPath, forKey: Key.destinationPath) } }
-    @Published var convert: Bool { didSet { defaults.set(convert, forKey: Key.convert) } }
-    @Published var originals: OriginalsMode { didSet { defaults.set(originals.rawValue, forKey: Key.originals) } }
-    @Published var quality: Double { didSet { defaults.set(quality, forKey: Key.quality) } }
-    @Published var convertOtherHEIC: Bool { didSet { defaults.set(convertOtherHEIC, forKey: Key.convertOther) } }
+    @Published var enabled: Bool { didSet { defaults.set(enabled, forKey: Key.enabled); authorization.invalidate() } }
+    @Published var useDestination: Bool { didSet { defaults.set(useDestination, forKey: Key.useDestination); authorization.invalidate() } }
+    @Published var destinationPath: String { didSet { defaults.set(destinationPath, forKey: Key.destinationPath); authorization.invalidate() } }
+    @Published var convert: Bool { didSet { defaults.set(convert, forKey: Key.convert); authorization.invalidate() } }
+    @Published var originals: OriginalsMode { didSet { defaults.set(originals.rawValue, forKey: Key.originals); authorization.invalidate() } }
+    @Published var quality: Double { didSet { defaults.set(quality, forKey: Key.quality); authorization.invalidate() } }
+    @Published var convertOtherHEIC: Bool { didSet { defaults.set(convertOtherHEIC, forKey: Key.convertOther); authorization.invalidate() } }
 
     // MARK: State
 
@@ -57,6 +59,7 @@ final class AirDropInboxModel: ObservableObject {
     /// AirDrops that were already in Downloads before the inbox was turned on.
     @Published private(set) var earlier = 0
     @Published private(set) var migratedFrom: String?
+    @Published private(set) var retrying = false
 
     var watchFolder: URL {
         if let custom = defaults.string(forKey: Key.watchFolder), !custom.isEmpty {
@@ -81,6 +84,17 @@ final class AirDropInboxModel: ObservableObject {
 
     private let queue = DispatchQueue(label: "easy-eject.airdrop-inbox")
     private let processor = AirDropInbox.Processor()   // used only on `queue`
+    private var authorization = AirDropInbox.ScanAuthorization()
+    private var activityID: UUID?
+    private var protectedEjectKeys = Set<String>()
+    private var terminating = false
+    private var terminationReply: (() -> Void)?
+    var isProcessing: Bool { activityID != nil }
+
+    private var destinationIdentity: AirDropInbox.DestinationIdentity? {
+        get { defaults.data(forKey: Key.destinationIdentity).flatMap { try? JSONDecoder().decode(AirDropInbox.DestinationIdentity.self, from: $0) } }
+        set { defaults.set(newValue.flatMap { try? JSONEncoder().encode($0) }, forKey: Key.destinationIdentity) }
+    }
     private var source: DispatchSourceFileSystemObject?
     private var heartbeat: Timer?
     private var pending: DispatchWorkItem?
@@ -115,13 +129,16 @@ final class AirDropInboxModel: ObservableObject {
         Publishers.MergeMany(
             $enabled.map { _ in () }.eraseToAnyPublisher(), $useDestination.map { _ in () }.eraseToAnyPublisher(),
             $destinationPath.map { _ in () }.eraseToAnyPublisher(), $convert.map { _ in () }.eraseToAnyPublisher(),
-            $originals.map { _ in () }.eraseToAnyPublisher(), $convertOtherHEIC.map { _ in () }.eraseToAnyPublisher())
-            .dropFirst(6)
+            $originals.map { _ in () }.eraseToAnyPublisher(), $convertOtherHEIC.map { _ in () }.eraseToAnyPublisher(),
+            $quality.map { _ in () }.eraseToAnyPublisher())
+            .dropFirst(7)
             .debounce(for: .milliseconds(300), scheduler: RunLoop.main)
             .sink { [weak self] in self?.restart() }
             .store(in: &bag)
         // Pick up AirDrops promptly once the standalone app quits.
-        NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didTerminateApplicationNotification)
+        let workspace = NSWorkspace.shared.notificationCenter
+        workspace.publisher(for: NSWorkspace.didTerminateApplicationNotification)
+            .merge(with: workspace.publisher(for: NSWorkspace.didLaunchApplicationNotification))
             .compactMap { $0.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication }
             .filter { $0.bundleIdentifier == Self.standaloneBundleID }
             .sink { [weak self] _ in self?.restart() }
@@ -131,7 +148,9 @@ final class AirDropInboxModel: ObservableObject {
 
     func restart() {
         stopWatching()
-        guard enabled else { status = .off; return }
+        authorization.invalidate()
+        authorization = AirDropInbox.ScanAuthorization()
+        guard enabled, !terminating else { status = .off; return }
         // Only AirDrops that arrive from now on are handled automatically;
         // older ones wait for "Process Earlier AirDrops".
         if watchingSince == nil { watchingSince = Date() }
@@ -152,7 +171,7 @@ final class AirDropInboxModel: ObservableObject {
         // A slow heartbeat catches anything the folder events miss, and retries
         // after a permission or drive problem.
         heartbeat = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
-            Task { @MainActor in
+            MainActor.assumeIsolated {
                 guard let self else { return }
                 if self.source == nil { self.restart() } else { self.scheduleScan(after: 0) }
             }
@@ -165,13 +184,44 @@ final class AirDropInboxModel: ObservableObject {
         pending?.cancel(); pending = nil
     }
 
+    func blocksEject(_ volume: URL) -> Bool {
+        isProcessing && !protectedEjectKeys.isDisjoint(with: ImportVolumes.reservationKeys(volume))
+    }
+
+    /// Stop admitting background work before replying to AppKit. A scan with
+    /// a file in progress completes its current operation and records it first.
+    func prepareForTermination(reply: @escaping () -> Void) -> Bool {
+        terminating = true
+        authorization.invalidate()
+        stopWatching()
+        guard isProcessing else { return false }
+        terminationReply = reply
+        return true
+    }
+
+    private func beginActivity(_ id: UUID, authorization: AirDropInbox.ScanAuthorization,
+                               options: AirDropInbox.Options) -> Bool {
+        guard authorization.isCurrent, !terminating else { return false }
+        if activityID == id { return true }
+        let folders = [options.watchFolder, options.destination].compactMap { $0 }
+        let keys = Set(folders.flatMap { folder -> Set<String> in
+            if let root = try? ImportVolumes.root(folder) { return ImportVolumes.reservationKeys(root) }
+            return []
+        })
+        guard !DriveManager.shared.isEjecting, !DroneImportManager.shared.isReservedForEject(keys) else { return false }
+        activityID = id
+        protectedEjectKeys = keys
+        return true
+    }
+
     private var standaloneRunning: Bool {
         !NSRunningApplication.runningApplications(withBundleIdentifier: Self.standaloneBundleID).isEmpty
     }
 
     private func options() -> AirDropInbox.Options {
         AirDropInbox.Options(watchFolder: watchFolder, destination: destinationURL, convert: convert, originals: originals,
-                             quality: quality, convertOtherHEIC: convertOtherHEIC, since: watchingSince)
+                             quality: quality, convertOtherHEIC: convertOtherHEIC, since: watchingSince,
+                             destinationIdentity: destinationIdentity)
     }
 
     func scheduleScan(after delay: Double) {
@@ -183,27 +233,43 @@ final class AirDropInboxModel: ObservableObject {
     }
 
     private func runScan(processEarlier: Bool, probe: Bool = false) {
+        guard enabled, !terminating, authorization.isCurrent else { return }
         guard !standaloneRunning else { status = .standaloneRunning; return }
         let opts = options()
         let processor = processor
+        let authorization = authorization
+        let activityID = UUID()
         queue.async { [weak self] in
-            let result = processor.scan(opts, processEarlier: processEarlier, probe: probe)
-            DispatchQueue.main.async { self?.apply(result, processEarlier: processEarlier) }
+            let result = processor.scan(opts, processEarlier: processEarlier, probe: probe, authorization: authorization) {
+                DispatchQueue.main.sync { self?.beginActivity(activityID, authorization: authorization, options: opts) ?? false }
+            }
+            DispatchQueue.main.async {
+                self?.apply(result, processEarlier: processEarlier, authorization: authorization, activityID: activityID)
+            }
         }
     }
 
-    private func apply(_ result: AirDropInbox.ScanResult, processEarlier: Bool) {
-        guard enabled else { return }
+    private func apply(_ result: AirDropInbox.ScanResult, processEarlier: Bool,
+                       authorization: AirDropInbox.ScanAuthorization, activityID: UUID) {
+        if !result.entries.isEmpty { record(result.entries) }
+        if activityID == self.activityID {
+            self.activityID = nil
+            protectedEjectKeys.removeAll()
+            let reply = terminationReply
+            terminationReply = nil
+            reply?()
+        }
+        guard enabled, !terminating, authorization === self.authorization, authorization.isCurrent else { return }
         if let problem = result.watchProblem ?? result.destinationProblem {
             switch problem {
             case .noAccess(let url): status = .needsAccess(url)
             case .missing(let url): status = .destinationMissing(url)
+            case .destinationChanged(let url): status = .destinationChanged(url)
             }
         } else {
             status = .watching
         }
         if !processEarlier { earlier = result.earlier }
-        if !result.entries.isEmpty { record(result.entries) }
         if result.settling || processEarlier { scheduleScan(after: 2) }
     }
 
@@ -223,9 +289,34 @@ final class AirDropInboxModel: ObservableObject {
         let lines = entries.map { "\(stamp.string(from: $0.date)) [\($0.kind.rawValue)] \($0.title): \($0.detail)\n" }.joined()
         try? FileManager.default.createDirectory(at: logURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         if let handle = try? FileHandle(forWritingTo: logURL) {
-            handle.seekToEndOfFile(); handle.write(Data(lines.utf8)); try? handle.close()
+            defer { try? handle.close() }
+            if (try? handle.seekToEnd()) != nil { try? handle.write(contentsOf: Data(lines.utf8)) }
         } else {
             try? Data(lines.utf8).write(to: logURL)
+        }
+    }
+
+    func canRetry(_ entry: AirDropInbox.Entry) -> Bool {
+        guard enabled, !outputUnavailable, entry.kind == .failed, let path = entry.path else { return false }
+        return AirDropInbox.Processor.canRetry(URL(fileURLWithPath: path), options())
+    }
+
+    func retry(_ entry: AirDropInbox.Entry) {
+        guard !retrying, authorization.isCurrent, !standaloneRunning, canRetry(entry), let path = entry.path else { return }
+        let url = URL(fileURLWithPath: path)
+        let opts = options()
+        let authorization = authorization
+        let processor = processor
+        let activityID = UUID()
+        retrying = true
+        queue.async { [weak self] in
+            let result = processor.retry(url, opts, authorization: authorization) {
+                DispatchQueue.main.sync { self?.beginActivity(activityID, authorization: authorization, options: opts) ?? false }
+            }
+            DispatchQueue.main.async {
+                self?.retrying = false
+                self?.apply(result, processEarlier: true, authorization: authorization, activityID: activityID)
+            }
         }
     }
 
@@ -266,9 +357,27 @@ final class AirDropInboxModel: ObservableObject {
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders")!)
     }
 
+    var outputUnavailable: Bool {
+        switch status {
+        case .destinationMissing, .destinationChanged, .needsAccess: return true
+        default: return false
+        }
+    }
+
     func openOutputFolder() {
-        try? FileManager.default.createDirectory(at: outputFolder, withIntermediateDirectories: true)
-        NSWorkspace.shared.open(outputFolder)
+        let folder = outputFolder
+        if outputUnavailable || AirDropInbox.Processor.checkDestination(folder, expected: destinationURL == nil ? nil : destinationIdentity) != nil {
+            NSWorkspace.shared.open(watchFolder)
+        } else {
+            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            NSWorkspace.shared.open(folder)
+        }
+    }
+
+    func reveal(_ path: String) {
+        let url = URL(fileURLWithPath: path)
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([url])
     }
 
     func openLog() {
@@ -285,7 +394,9 @@ final class AirDropInboxModel: ObservableObject {
         panel.directoryURL = URL(fileURLWithPath: (destinationPath as NSString).expandingTildeInPath).deletingLastPathComponent()
         NSApp.activate()
         if panel.runModal() == .OK, let url = panel.url {
-            destinationPath = url.path
+            let folder = url.resolvingSymlinksInPath()
+            destinationIdentity = AirDropInbox.DestinationIdentity.read(folder)
+            destinationPath = folder.path
             useDestination = true
         }
     }
@@ -296,6 +407,7 @@ final class AirDropInboxModel: ObservableObject {
         case .watching: return "Watching Downloads for AirDrops"
         case .needsAccess(let url): return "macOS hasn't allowed access to \((url.path as NSString).abbreviatingWithTildeInPath). Allow Easy Eject in Privacy & Security → Files and Folders."
         case .destinationMissing(let url): return "\((url.path as NSString).abbreviatingWithTildeInPath) isn't available. AirDrops stay in Downloads until it is."
+        case .destinationChanged(let url): return "Choose \((url.path as NSString).abbreviatingWithTildeInPath) again to confirm this destination. AirDrops stay in Downloads."
         case .standaloneRunning: return "Automatic HEIC to JPEG is still running, so it handles AirDrops. Quit it to let Easy Eject take over."
         }
     }

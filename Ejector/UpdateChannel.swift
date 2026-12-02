@@ -31,7 +31,7 @@ import SwiftUI
     private var started = false
 
     private var canRestart: Bool {
-        !DroneImportManager.shared.busy && !DriveManager.shared.isEjecting &&
+        !DroneImportManager.shared.busy && !DriveManager.shared.isEjecting && !AirDropInboxModel.shared.isProcessing &&
         NSApp.modalWindow == nil && !NSApp.windows.contains { !$0.sheets.isEmpty }
     }
 
@@ -58,7 +58,7 @@ import SwiftUI
     func updater(_ updater: SPUUpdater, mayPerform updateCheck: SPUUpdateCheck) throws {
         guard canRestart else {
             throw NSError(domain: "EasyEject.Update", code: 1,
-                          userInfo: [NSLocalizedDescriptionKey: "Finish the current import, eject, or open dialog before checking for updates."])
+                          userInfo: [NSLocalizedDescriptionKey: "Finish the current import, eject, AirDrop, or open dialog before checking for updates."])
         }
     }
 
@@ -90,7 +90,7 @@ struct UpdateSettingsView: View {
             Text("App updates").font(.headline)
             Toggle("Automatically check for updates", isOn: Binding(
                 get: { updater.automaticallyChecks }, set: { updater.setAutomaticChecks($0) }))
-            Text("Checks GitHub for signed updates. You choose when to install. Easy Eject waits for imports, ejection and open dialogs to finish before restarting.")
+            Text("Checks GitHub for signed updates. You choose when to install. Easy Eject waits for imports, ejection, AirDrop processing and open dialogs to finish before restarting.")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             if updater.waitingForIdle {
                 Text("Update ready. Waiting for Easy Eject to finish its current work.").font(.caption)

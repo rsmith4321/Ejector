@@ -19,6 +19,10 @@ final class LogManager {
         precondition(support.lastPathComponent == "support" && support.deletingLastPathComponent().lastPathComponent.hasPrefix("ee-quick-share-integration-"))
         UserDefaults.standard.set(false, forKey: "showEjectNotifications")
         UserDefaults.standard.set(false, forKey: ImportDefaults.automaticImportKey)
+        // Only this generated disk image represents a separate camera device in this fixture.
+        ImportVolumeTestHooks.backingDevices = { url in
+            url.standardizedFileURL == source.standardizedFileURL ? [UInt64.max] : nil
+        }
         let manager = DroneImportManager(supportDirectory: support)
         let destination = support.appendingPathComponent("destination")
         try! FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
@@ -42,7 +46,9 @@ final class LogManager {
                     for child in view.subviews { visit(child) }
                 }
                 for window in NSApp.windows { if let view = window.contentView { visit(view) } }
-                if let button = buttons.first(where: { $0.title == "Make Quick Share Copies" }) {
+                if let approve = buttons.first(where: { $0.title == "Import files" }) {
+                    approve.performClick(nil)
+                } else if let button = buttons.first(where: { $0.title == "Make Quick Share Copies" }) {
                     shareDialogSeen = true
                     precondition(button.keyEquivalent.isEmpty)
                     if makeCopies {

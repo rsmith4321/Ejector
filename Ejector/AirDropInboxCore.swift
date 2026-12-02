@@ -10,7 +10,7 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
-enum AirDropInbox {
+nonisolated enum AirDropInbox {
     /// What to do with a HEIC once its JPEG exists. Nothing is ever deleted
     /// permanently: "trash" uses the Trash, so Finder's Put Back still works.
     enum OriginalsMode: String, CaseIterable, Identifiable {
@@ -25,7 +25,7 @@ enum AirDropInbox {
         }
     }
 
-    struct Options {
+    struct Options: Sendable {
         /// The folder AirDrop saves into (~/Downloads).
         var watchFolder: URL
         /// Where AirDrops go; nil leaves them in the watch folder.
@@ -37,9 +37,38 @@ enum AirDropInbox {
         var convertOtherHEIC = false
         /// Only items that arrived at or after this date; nil means every item.
         var since: Date?
+        var destinationIdentity: DestinationIdentity? = nil
     }
 
-    struct Entry: Codable, Identifiable, Equatable {
+    struct DestinationIdentity: Codable, Equatable {
+        let volumeUUID: String
+        let inode: UInt64
+
+        static func read(_ directory: URL) -> Self? {
+            let path = directory.resolvingSymlinksInPath()
+            guard path.path == directory.standardizedFileURL.path,
+                  path.pathComponents.starts(with: ["/", "Volumes"]),
+                  let values = try? URL(fileURLWithPath: path.path).resourceValues(forKeys: [.volumeUUIDStringKey, .volumeURLKey]),
+                  values.volume?.pathComponents.starts(with: ["/", "Volumes"]) == true,
+                  let uuid = values.volumeUUIDString
+            else { return nil }
+            var info = stat()
+            guard lstat(path.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR else { return nil }
+            return Self(volumeUUID: uuid, inode: UInt64(info.st_ino))
+        }
+    }
+
+    // Serial processing snapshots an immutable configuration. The main actor can
+    // invalidate it immediately while a scan is queued or ImageIO is working.
+    final class ScanAuthorization: @unchecked Sendable {
+        private let lock = NSLock()
+        private var current = true
+
+        func invalidate() { lock.lock(); current = false; lock.unlock() }
+        var isCurrent: Bool { lock.lock(); defer { lock.unlock() }; return current }
+    }
+
+    struct Entry: Codable, Identifiable, Equatable, Sendable {
         enum Kind: String, Codable { case converted, moved, warning, failed }
         var id = UUID()
         var date = Date()
@@ -52,13 +81,14 @@ enum AirDropInbox {
         var originalPath: String? = nil
     }
 
-    enum ScanProblem: Equatable {
+    enum ScanProblem: Equatable, Sendable {
         /// macOS refused to let us read the folder (Files and Folders privacy).
         case noAccess(URL)
         case missing(URL)
+        case destinationChanged(URL)
     }
 
-    struct ScanResult {
+    struct ScanResult: Sendable {
         var entries: [Entry] = []
         /// Something may still be arriving; scan again shortly.
         var settling = false
@@ -108,12 +138,20 @@ enum AirDropInbox {
     final class Processor: @unchecked Sendable {   // used from one serial queue
         private let fm = FileManager.default
         /// Size and modification date at the previous scan, to tell when a file has stopped growing.
-        private var lastSeen: [String: (size: Int, modified: Date)] = [:]
+        private struct Observation: Equatable {
+            let stamp: SourceStamp
+            let size: Int
+        }
 
-        func scan(_ o: Options, processEarlier: Bool = false, probe: Bool = false) -> ScanResult {
+        private var lastSeen: [String: Observation] = [:]
+
+        func scan(_ o: Options, processEarlier: Bool = false, probe: Bool = false,
+                  authorization: ScanAuthorization? = nil, beginActivity: () -> Bool = { true }) -> ScanResult {
             var result = ScanResult()
-            if probe, let problem = probeDestination(o) {
-                result.destinationProblem = problem
+            guard authorization?.isCurrent != false else { return result }
+            if let dest = o.destination {
+                result.destinationProblem = Self.checkDestination(dest, expected: o.destinationIdentity)
+                if probe, result.destinationProblem == nil { result.destinationProblem = probeDestination(o) }
             }
             let keys: [URLResourceKey] = [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .isPackageKey,
                                           .fileSizeKey, .contentModificationDateKey, .addedToDirectoryDateKey, .creationDateKey]
@@ -125,8 +163,8 @@ enum AirDropInbox {
                 return result
             }
 
-            var ready: [URL] = []
-            var seenNow: [String: (size: Int, modified: Date)] = [:]
+            var ready: [(url: URL, stamp: SourceStamp)] = []
+            var seenNow: [String: Observation] = [:]
             for url in items {
                 guard let v = try? url.resourceValues(forKeys: Set(keys)), v.isSymbolicLink != true else { continue }
                 let ext = url.pathExtension.lowercased()
@@ -134,22 +172,34 @@ enum AirDropInbox {
                 guard needsAction(url, o) else { continue }
 
                 let arrived = v.addedToDirectoryDate ?? FileTags.quarantine(url)?.date ?? v.creationDate ?? .distantPast
-                if let since = o.since, arrived < since.addingTimeInterval(-1) {
-                    if !processEarlier { result.earlier += 1; continue }
+                let isEarlier = o.since.map { arrived < $0.addingTimeInterval(-1) } ?? false
+                if processEarlier {
+                    guard isEarlier, FileTags.isAirDrop(url) else { continue }
+                } else if isEarlier {
+                    if FileTags.isAirDrop(url) { result.earlier += 1 }
+                    continue
                 }
                 // Wait until the item has stopped changing: same size and date as
                 // the last scan, and untouched for two seconds.
-                let size = v.fileSize ?? Self.folderSize(url)
-                let modified = v.contentModificationDate ?? .distantPast
-                seenNow[url.path] = (size, modified)
-                let prev = lastSeen[url.path]
-                let stable = prev?.size == size && prev?.modified == modified && Date().timeIntervalSince(modified) > 2
-                if stable || processEarlier && Date().timeIntervalSince(modified) > 2 { ready.append(url) } else { result.settling = true }
+                guard let stamp = SourceStamp(url) else { continue }
+                let modified = Date(timeIntervalSince1970: Double(stamp.seconds) + Double(stamp.nanos) / 1_000_000_000)
+                let observation = Observation(stamp: stamp, size: v.fileSize ?? Self.folderSize(url))
+                seenNow[url.path] = observation
+                let oldEnough = Date().timeIntervalSince(modified) > 2
+                if oldEnough && (lastSeen[url.path] == observation || processEarlier) {
+                    ready.append((url, stamp))
+                } else {
+                    result.settling = true
+                }
             }
             lastSeen = seenNow
-            guard !ready.isEmpty else { return result }
+            guard !ready.isEmpty, result.destinationProblem == nil, authorization?.isCurrent != false else { return result }
 
             if let dest = o.destination {
+                if let problem = Self.checkDestination(dest, expected: o.destinationIdentity) {
+                    result.destinationProblem = problem
+                    return result
+                }
                 do {
                     try fm.createDirectory(at: dest, withIntermediateDirectories: true)
                     guard fm.isWritableFile(atPath: dest.path) else { throw CocoaError(.fileWriteNoPermission) }
@@ -159,9 +209,43 @@ enum AirDropInbox {
                     return result
                 }
             }
-            for url in ready.sorted(by: { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }) {
-                result.entries.append(handle(url, o))
+            for (url, stamp) in ready.sorted(by: { $0.url.lastPathComponent.localizedStandardCompare($1.url.lastPathComponent) == .orderedAscending }) {
+                guard authorization?.isCurrent != false else { break }
+                if let dest = o.destination, let problem = Self.checkDestination(dest, expected: o.destinationIdentity) {
+                    result.destinationProblem = problem
+                    break
+                }
+                guard beginActivity() else { break }
+                if let entry = handle(url, o, source: stamp, authorization: authorization) { result.entries.append(entry) }
                 lastSeen[url.path] = nil
+            }
+            return result
+        }
+
+        static func canRetry(_ url: URL, _ o: Options) -> Bool {
+            o.convert && sameFolder(url.deletingLastPathComponent(), o.watchFolder)
+                && isHEIC(url) && SourceStamp(url)?.type == S_IFREG
+                && FileTags.get(FileTags.handled, url) == "convert-failed"
+                && (FileTags.isAirDrop(url) || o.convertOtherHEIC)
+        }
+
+        func retry(_ url: URL, _ o: Options, authorization: ScanAuthorization,
+                   beginActivity: () -> Bool = { true }) -> ScanResult {
+            var result = ScanResult()
+            guard authorization.isCurrent, Self.canRetry(url, o), let source = SourceStamp(url) else { return result }
+            if let dest = o.destination, FileTags.isAirDrop(url) {
+                if let problem = probeDestination(o) {
+                    result.destinationProblem = problem
+                    return result
+                }
+                if !fm.isWritableFile(atPath: dest.path) {
+                    result.destinationProblem = .noAccess(dest)
+                    return result
+                }
+            }
+            guard beginActivity() else { return result }
+            if let entry = handle(url, o, source: source, authorization: authorization, retrying: true) {
+                result.entries.append(entry)
             }
             return result
         }
@@ -170,12 +254,49 @@ enum AirDropInbox {
         /// at setup rather than in the middle of the first AirDrop.
         func probeDestination(_ o: Options) -> ScanProblem? {
             guard let dest = o.destination else { return nil }
+            if let problem = Self.checkDestination(dest, expected: o.destinationIdentity) { return problem }
             do {
                 try fm.createDirectory(at: dest, withIntermediateDirectories: true)
                 _ = try fm.contentsOfDirectory(atPath: dest.path)
                 return nil
             } catch {
                 return Self.problem(for: error, at: dest)
+            }
+        }
+
+        static func checkDestination(_ url: URL, expected: DestinationIdentity?) -> ScanProblem? {
+            let external = url.resolvingSymlinksInPath().pathComponents.starts(with: ["/", "Volumes"])
+            guard external || expected != nil else { return nil }
+            let parts = url.standardizedFileURL.pathComponents
+            if parts.count >= 3, parts[1] == "Volumes",
+               !FileManager.default.fileExists(atPath: "/Volumes/" + parts[2]) { return .missing(url) }
+            guard let expected, DestinationIdentity.read(url) == expected else { return .destinationChanged(url) }
+            return nil
+        }
+
+        private struct SourceStamp: Equatable {
+            let device: dev_t
+            let inode: ino_t
+            let type: mode_t
+            let size: off_t
+            let seconds: Int
+            let nanos: Int
+            let changeSeconds: Int
+            let changeNanos: Int
+
+            init?(_ url: URL) {
+                var info = stat()
+                guard lstat(url.path, &info) == 0 else { return nil }
+                let type = info.st_mode & S_IFMT
+                guard type == S_IFREG || type == S_IFDIR else { return nil }
+                device = info.st_dev
+                inode = info.st_ino
+                self.type = type
+                size = info.st_size
+                seconds = info.st_mtimespec.tv_sec
+                nanos = info.st_mtimespec.tv_nsec
+                changeSeconds = info.st_ctimespec.tv_sec
+                changeNanos = info.st_ctimespec.tv_nsec
             }
         }
 
@@ -188,17 +309,27 @@ enum AirDropInbox {
             return o.convertOtherHEIC && o.convert && isHEIC(url) && Self.isRegularFile(url)
         }
 
-        func handle(_ url: URL, _ o: Options) -> Entry {
+        private func handle(_ url: URL, _ o: Options, source: SourceStamp, authorization: ScanAuthorization?,
+                            retrying: Bool = false) -> Entry? {
+            guard authorization?.isCurrent != false, SourceStamp(url) == source,
+                  retrying ? Self.canRetry(url, o) : needsAction(url, o) else { return nil }
             let airDrop = FileTags.isAirDrop(url)
             let name = url.lastPathComponent
             let targetDir = airDrop ? (o.destination ?? o.watchFolder) : o.watchFolder
             let place = sameFolder(targetDir, o.watchFolder) ? "Downloads" : targetDir.lastPathComponent
 
-            if o.convert && isHEIC(url) && Self.isRegularFile(url) {
+            let authorized: () -> Bool = {
+                authorization?.isCurrent != false && SourceStamp(url) == source
+                    && (o.destination.map { Self.checkDestination($0, expected: o.destinationIdentity) == nil } ?? true)
+            }
+            if o.convert && isHEIC(url) && source.type == S_IFREG {
                 let base = url.deletingPathExtension().lastPathComponent
                 let jpeg = freeURL(in: targetDir, base: base, ext: "jpg")
-                switch convert(url, to: jpeg, quality: o.quality) {
+                switch convert(url, to: jpeg, quality: o.quality, validate: authorized) {
+                case .cancelled:
+                    return nil
                 case .failure(let reason):
+                    guard authorized() else { return nil }
                     if airDrop && !sameFolder(targetDir, o.watchFolder), let moved = try? moveAside(url, to: targetDir) {
                         return Entry(kind: .failed, title: name, detail: "Couldn't convert (\(reason)); moved as is to \(place)", path: moved.path)
                     }
@@ -208,6 +339,9 @@ enum AirDropInbox {
                     break
                 }
                 let jpegNote = "\(name) \u{2192} \(jpeg.lastPathComponent)"
+                guard authorized() else {
+                    return Entry(kind: .warning, title: jpegNote, detail: "Converted. The original was left in Downloads because the file or Inbox settings changed.", path: jpeg.path, originalPath: url.path)
+                }
                 switch o.originals {
                 case .trash:
                     do {
@@ -216,7 +350,7 @@ enum AirDropInbox {
                         return Entry(kind: .converted, title: jpegNote, detail: "Converted \u{00B7} original in the Trash",
                                              path: jpeg.path, originalPath: trashed?.path)
                     } catch {
-                        FileTags.set(FileTags.handled, "kept", url)
+                        if SourceStamp(url) == source { FileTags.set(FileTags.handled, "kept", url) }
                         return Entry(kind: .warning, title: jpegNote, detail: "Converted, but the original couldn't go to the Trash: \(error.localizedDescription)", path: jpeg.path)
                     }
                 case .keepBeside, .keepInSubfolder:
@@ -229,17 +363,21 @@ enum AirDropInbox {
                     }
                     do {
                         try fm.createDirectory(at: keepDir, withIntermediateDirectories: true)
+                        guard authorized() else {
+                            return Entry(kind: .warning, title: jpegNote, detail: "Converted. The original was left in Downloads because the file or Inbox settings changed.", path: jpeg.path, originalPath: url.path)
+                        }
                         let kept = try moveAside(url, to: keepDir)
                         return Entry(kind: .converted, title: jpegNote, detail: "Converted \u{00B7} original kept \(where_)",
                                              path: jpeg.path, originalPath: kept.path)
                     } catch {
-                        FileTags.set(FileTags.handled, "kept", url)
+                        if SourceStamp(url) == source { FileTags.set(FileTags.handled, "kept", url) }
                         return Entry(kind: .warning, title: jpegNote, detail: "Converted; the original stayed in Downloads (\(error.localizedDescription))", path: jpeg.path)
                     }
                 }
             }
 
             // Not converting: an AirDrop that only needs to move.
+            guard authorized(), airDrop else { return nil }
             do {
                 let moved = try moveAside(url, to: targetDir)
                 return Entry(kind: .moved, title: name, detail: "Moved to \(place)", path: moved.path)
@@ -248,11 +386,12 @@ enum AirDropInbox {
             }
         }
 
-        enum ConvertResult { case success, failure(String) }
+        enum ConvertResult { case success, cancelled, failure(String) }
 
         /// Writes the JPEG under a hidden temporary name first and only renames it
         /// into place once ImageIO reads it back, so a failure never leaves a half file.
-        func convert(_ source: URL, to target: URL, quality: Double) -> ConvertResult {
+        func convert(_ source: URL, to target: URL, quality: Double, validate: () -> Bool = { true }) -> ConvertResult {
+            guard validate() else { return .cancelled }
             guard let src = CGImageSourceCreateWithURL(source as CFURL, nil), CGImageSourceGetCount(src) > 0 else {
                 return .failure("not a readable image")
             }
@@ -271,12 +410,13 @@ enum AirDropInbox {
                   CGImageSourceGetType(check) as String? == UTType.jpeg.identifier,
                   CGImageSourceCreateImageAtIndex(check, 0, nil) != nil
             else { return .failure("the JPEG didn't read back") }
+            copyDates(from: source, to: temp)
+            guard validate() else { return .cancelled }
             do {
                 try fm.moveItem(at: temp, to: target)
             } catch {
                 return .failure(error.localizedDescription)
             }
-            copyDates(from: source, to: target)
             return .success
         }
 

@@ -19,6 +19,8 @@ nonisolated struct Drive: Identifiable {
     let isEjectable: Bool
     let isRemovable: Bool
     let isInternal: Bool
+    let ejectSnapshot: EjectVolumeSnapshot?
+    let ejectConnection: UUID
 
     var displayName: String {
         if let cardType = cardType, cardType != .unknown {

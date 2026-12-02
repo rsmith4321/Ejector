@@ -46,5 +46,32 @@ struct ImportFailure: LocalizedError { let errorDescription: String?; init(_ mes
         })
         precondition(finished)
         print("PASS final verification failure never reports safe to unplug")
+
+        let tokens = EjectConnectionTokens()
+        let selected = [a.standardizedFileURL: tokens.token(for: a)]
+        tokens.invalidate(b)
+        try! tokens.validate(selected)
+        tokens.invalidate(a)
+        let reconnected = [a.standardizedFileURL: tokens.token(for: a)]
+        do {
+            try tokens.validate(selected)
+            preconditionFailure("Reused mount path accepted for cleanup")
+        } catch { }
+        try! tokens.validate(reconnected)
+        print("PASS stale selections fail after reconnect; unrelated mount changes preserve current choices")
+
+        let hidden = URL(fileURLWithPath: "/System/Volumes/Hidden")
+        let unrelated = URL(fileURLWithPath: "/test/Unrelated")
+        let original = ImportVolumes.diskMembers(in: [a, unrelated], matching: ["media:1"], including: []) {
+            $0 == a ? ["disk1", "media:1"] : ["media:2"]
+        }
+        let changed = ImportVolumes.diskMembers(in: [a, hidden, unrelated], matching: ["media:1"], including: []) {
+            if $0 == hidden { return ["disk3", "media:1"] }
+            return $0 == a ? ["disk1", "media:1"] : ["media:2"]
+        }
+        precondition(original == [a] && Set(changed) == [a, hidden])
+        let samePathReplacement = ImportVolumes.diskMembers(in: [a, unrelated], matching: ["media:1"], including: [a]) { _ in ["media:2"] }
+        precondition(samePathReplacement == [a])
+        print("PASS mounted hidden sibling with shared backing and replacement at a selected path prevent safe-unplug confirmation")
     }
 }

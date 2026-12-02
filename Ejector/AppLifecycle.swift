@@ -10,7 +10,6 @@ import Combine
     private var configured = false
     private let importer = DroneImportManager.shared
     private let manager = DriveManager.shared
-    private var connectedCards = 0
     private var attentionShown = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -28,6 +27,7 @@ import Combine
         updateStatus()
         UpdateChannel.start()
         #if !APP_STORE
+        importer.additionalEjectBlocker = { AirDropInboxModel.shared.blocksEject($0) }
         AirDropInboxModel.shared.launch()
         #endif
     }
@@ -50,25 +50,25 @@ import Combine
         #endif
     }
     private func updateStatus() {
-        let symbol = importer.busy ? "arrow.down.circle" : (importer.needsAttention ? "exclamationmark.triangle" : "eject.fill")
-        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: importer.needsAttention ? "Easy Eject: needs attention" : "Easy Eject")
+        let needsAttention = manager.ejectIssue != nil || importer.needsAttention
+        let symbol = manager.isEjecting ? "externaldrive" :
+            (importer.busy ? "arrow.down.circle" : (needsAttention ? "exclamationmark.triangle" : "eject.fill"))
+        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: manager.ejectStatus
+            ?? (needsAttention ? "Easy Eject: needs attention" : "Easy Eject"))
         image?.isTemplate = true; item?.button?.image = image
         item?.button?.imagePosition = .imageLeading
         item?.button?.font = .monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
         let cards = manager.drives.filter { $0.isCameraCard || $0.isEmulatorCard }
         let count = Set(cards.map { ImportVolumes.physicalID($0.url) ?? $0.url.path }).count
-        // Unplugging every card resolves the issue it raised, so clear the warning icon on its own.
-        // The explanation stays in Device Media Imports as the last (dismissed) issue.
-        if count == 0, connectedCards > 0, importer.needsAttention { importer.dismissIssue() }
-        connectedCards = count
         if importer.needsAttention != attentionShown {
             attentionShown = importer.needsAttention
             if attentionShown { importer.logIssue() }
         }
-        item?.button?.title = importer.menuTitle.isEmpty ? (count > 0 ? "\(count)" : "") : importer.menuTitle
-        item?.button?.toolTip = importer.needsAttention
+        item?.button?.title = manager.isEjecting ? "Ejecting" :
+            (importer.menuTitle.isEmpty ? (count > 0 ? "\(count)" : "") : importer.menuTitle)
+        item?.button?.toolTip = manager.ejectStatus ?? (needsAttention
             ? "Easy Eject: choose View Issue for details."
-            : "Easy Eject: \(count) recognized card disks"
+            : "Easy Eject: \(count) recognized card disks")
     }
     private func heading(_ title: String, _ menu: NSMenu) {
         let row = menu.addItem(withTitle: title, action: nil, keyEquivalent: ""); row.isEnabled = false
@@ -115,13 +115,17 @@ import Combine
             }
         }
         menu.addItem(.separator())
+        if let ejectStatus = manager.ejectStatus { heading(ejectStatus, menu) }
         if importer.busy { heading("\(importer.activeName): \(importer.menuTitle)", menu) }
-        else if importer.needsAttention {
+        if manager.ejectIssue != nil || (!importer.busy && importer.needsAttention) {
             add("View Issue…", #selector(viewIssue), menu, icon: "exclamationmark.triangle")
         }
         add("Device Media Imports…", #selector(imports), menu)
         #if !APP_STORE
-        if AirDropInboxModel.shared.enabled { add("Open AirDrop Folder", #selector(openAirDropFolder), menu) }
+        if AirDropInboxModel.shared.enabled {
+            add(AirDropInboxModel.shared.outputUnavailable ? "Open Downloads" : "Open AirDrop Folder",
+                #selector(openAirDropFolder), menu)
+        }
         #endif
         #if APP_STORE
         add("Authorize a Card…", #selector(authorize), menu)
@@ -142,14 +146,19 @@ import Combine
         manager.eject(drive: drive, clean: UserDefaults.standard.bool(forKey: "cleanCardsOnEject"))
     }
     private func other(_ drive: Drive, clean: Bool) {
+        let selection: DriveManager.EjectSelection
+        do { selection = try manager.prepareEject(drive) }
+        catch { manager.operationFailed(error, target: drive.ejectSnapshot); return }
         if UserDefaults.standard.object(forKey: "warnBeforeEjectingSSD") as? Bool ?? true {
             let alert = NSAlert(); alert.messageText = "Confirm Ejection"
-            alert.informativeText = "\(drive.name) is not recognized as a camera card. \(clean ? "Clean metadata and eject" : "Eject") this disk and all its partitions?"
+            let volumes = ListFormatter.localizedString(byJoining: selection.disk.members.map { $0.url.lastPathComponent })
+            let action = clean ? "Clean metadata on \(drive.name) and eject this disk?" : "Eject this disk?"
+            alert.informativeText = "\(action) Mounted volumes: \(volumes)."
             alert.addButton(withTitle: "Cancel")
             alert.addButton(withTitle: clean ? "Clean & Eject" : "Eject")
             NSApp.activate(); guard alert.runModal() == .alertSecondButtonReturn else { return }
         }
-        manager.eject(drive: drive, clean: clean)
+        manager.eject(drive: drive, clean: clean, selection: selection)
     }
     @objc private func ejectOther(_ sender: NSMenuItem) {
         guard let drive = sender.representedObject as? Drive else { return }
@@ -166,16 +175,21 @@ import Combine
     @objc private func viewIssue() {
         item?.menu?.cancelTracking()
         DispatchQueue.main.async { [self] in
+            let ejectIssue = manager.ejectIssue
             let alert = NSAlert(); alert.alertStyle = .warning
             alert.messageText = "Easy Eject needs attention"
-            alert.informativeText = importer.message
+            alert.informativeText = ejectIssue?.message ?? importer.message
             alert.addButton(withTitle: "Dismiss")
-            alert.addButton(withTitle: "Open Imports Window")
+            alert.addButton(withTitle: ejectIssue == nil ? "Open Imports Window" : "Show Debug Log")
             alert.addButton(withTitle: "Close")
             NSApp.activate()
             switch alert.runModal() {
-            case .alertFirstButtonReturn: importer.dismissIssue()
-            case .alertSecondButtonReturn: imports()
+            case .alertFirstButtonReturn:
+                if let ejectIssue { manager.dismissEjectIssue(ejectIssue.id) }
+                else { importer.dismissIssue() }
+            case .alertSecondButtonReturn:
+                if ejectIssue == nil { imports() }
+                else { logs() }
             default: break
             }
         }
@@ -218,6 +232,11 @@ import Combine
         if NSApp.windows.contains(where: { $0.identifier?.rawValue == "importsWindow" && !$0.sheets.isEmpty }) {
             imports(); return .terminateCancel
         }
+        #if !APP_STORE
+        if AirDropInboxModel.shared.prepareForTermination(reply: { sender.reply(toApplicationShouldTerminate: true) }) {
+            return .terminateLater
+        }
+        #endif
         return .terminateNow
     }
     func applicationWillTerminate(_ notification: Notification) { GlobalHotkeyManager.shared.stop() }

@@ -17,6 +17,11 @@ import AppKit
         precondition(grouped.buttons[0].keyEquivalent == "\r" && grouped.buttons[1].keyEquivalent.isEmpty)
         precondition(grouped.informativeText.contains("No matching media on Internal."))
         precondition(grouped.informativeText.contains("SD Card") && grouped.informativeText.contains("files to import"))
+        let queued = ImportEjectPrompt.make(hasMedia: true, deviceName: "Insta360", sourceName: "Internal",
+            storageSources: ["Internal", "SD Card"], pendingImports: ["SD Card profile"])
+        precondition(queued.buttons.map(\.title) == ["Keep Connected", "Finish Remaining Imports"])
+        precondition(queued.buttons[0].keyEquivalent == "\r" && queued.buttons[1].keyEquivalent.isEmpty)
+        precondition(queued.informativeText.contains("SD Card profile"))
         for button in [0, 1] {
             let alert = ImportEjectPrompt.make(hasMedia: button == 0, deviceName: "Test camera")
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {

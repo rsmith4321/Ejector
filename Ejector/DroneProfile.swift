@@ -7,6 +7,12 @@ nonisolated struct DroneProfile: Codable, Identifiable, Equatable, Sendable {
     var destinationBookmark: Data
     var destinationVolumeID: String
     var destinationLabel: String
+    struct BackupFolder: Codable, Equatable, Sendable {
+        var bookmark: Data
+        var volumeID: String
+        var path: String
+    }
+    var backupFolder: BackupFolder? = nil
     var sourceBookmark: Data? = nil
     var enabled = false
     var deleteOriginals = false

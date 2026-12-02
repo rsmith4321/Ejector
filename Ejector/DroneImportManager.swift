@@ -6,15 +6,17 @@ import UserNotifications
 @MainActor final class DroneImportManager: ObservableObject {
     static let shared = DroneImportManager()
     @Published var profiles: [DroneProfile] = []
+    @Published private(set) var receipts: [ImportReceipt] = []
     @Published var progress = ImportProgress(phase: "Ready")
     @Published var busy = false
     @Published var message = "Connect a camera, memory card, or FPV device to set up automatic imports."
     @Published var activeName = ""
     @Published var lastFolder: URL?
     @Published var hasError = false {
-        didSet { isIssueDismissed = false }
+        didSet { isIssueDismissed = false; ejectIssueTarget = nil }
     }
     @Published private(set) var isIssueDismissed = false
+    private var ejectIssueTarget: EjectVolumeSnapshot?
     var needsAttention: Bool { hasError && !isIssueDismissed }
     @Published var volumes: [URL] = []
     @Published private(set) var pendingEjects: [ImportCompletion] = []
@@ -31,13 +33,16 @@ import UserNotifications
     private var completions = ImportCompletionRegistry()
     private var connections: [URL: UUID] = [:]
     private var attempted = Set<String>()
+    private var attemptedSources: [URL: String] = [:]
     private var waiting = Set<String>()
     private var mountedIDs = Set<String>()
-    private var completedEjectID: String?
+    private var ejectedVolumeIDs = Set<String>()
     private var sourceRoot: URL?
     private var destinationRoot: URL?
+    private var secondaryDestinationRoot: URL?
     private var protectedPhysicalIDs = Set<String>()
     private var manualOperations = Set<String>()
+    var additionalEjectBlocker: ((URL) -> Bool)?
     private var cancellation: ImportCancellation?
     private var observations = Set<AnyCancellable>()
     private let queue = DispatchQueue(label: "com.ryansmithphotography.Ejector.import", qos: .utility)
@@ -57,6 +62,8 @@ import UserNotifications
         do { completedImports = try QuickShareImport.load(from: support.appendingPathComponent("completed-imports.json")) }
         catch { message = "Could not load completed imports: \(error.localizedDescription)"; hasError = true }
         #endif
+        do { receipts = try ImportReceipt.loadRecent(in: support) }
+        catch { message = "Could not load import receipts: \(error.localizedDescription)"; hasError = true }
         let center = NSWorkspace.shared.notificationCenter
         // Invalidate synchronously, before the debounced device-list refresh. BSD names and UUIDs
         // can both be reused when the same card is reconnected.
@@ -65,8 +72,25 @@ import UserNotifications
             .merge(with: center.publisher(for: NSWorkspace.didRenameVolumeNotification))
             .sink { [weak self] event in
                 guard let self, let url = event.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL else { return }
+                if event.name == NSWorkspace.didUnmountNotification {
+                    if let id = self.attemptedSources.removeValue(forKey: url.standardizedFileURL) {
+                        self.attempted.remove(id)
+                        self.waiting.remove(id)
+                    }
+                    if [self.sourceRoot, self.destinationRoot, self.secondaryDestinationRoot].contains(where: { $0?.standardizedFileURL == url.standardizedFileURL }) {
+                        self.cancellation?.cancel()
+                    }
+                } else if event.name == NSWorkspace.didRenameVolumeNotification,
+                          let oldURL = event.userInfo?[NSWorkspace.oldVolumeURLUserInfoKey] as? URL {
+                    if let id = self.attemptedSources.removeValue(forKey: oldURL.standardizedFileURL) {
+                        self.attemptedSources[url.standardizedFileURL] = id
+                    }
+                    self.connections[oldURL] = UUID()
+                    self.clearCompletions(for: oldURL)
+                }
                 self.connections[url] = UUID()
                 self.clearCompletions(for: url)
+                if event.name == NSWorkspace.didMountNotification { self.clearEjectedStatusIfReconnected(url) }
             }.store(in: &observations)
         center.publisher(for: NSWorkspace.didMountNotification)
             .merge(with: center.publisher(for: NSWorkspace.didUnmountNotification))
@@ -98,55 +122,102 @@ import UserNotifications
         isIssueDismissed = true
     }
 
+    func dismissDisconnectedEjectIssue(for url: URL) {
+        if ejectIssueTarget?.url == url {
+            dismissIssue()
+            ejectIssueTarget = nil
+        }
+    }
+
+    func ejectConnectionID(for url: URL) -> UUID {
+        let key = url.standardizedFileURL
+        if let token = connections[key] { return token }
+        let token = UUID()
+        connections[key] = token
+        return token
+    }
+
     /// Records each new warning in imports.log so it can be read after it is dismissed.
     func logIssue() { logEjectEvent("Needs attention | \(message)") }
 
-    func save(_ profile: DroneProfile) {
-        guard !busy else { return }
+    func saveProfile(_ profile: DroneProfile) throws {
+        guard !busy else { throw ImportFailure("An operation is running. Your changes are still here. Save after it finishes.") }
         var updated = profiles
         if let i = updated.firstIndex(where: { $0.id == profile.id }) { updated[i] = profile }
         else { updated.append(profile) }
-        persist(updated)
+        try persist(updated)
     }
-    func remove(_ id: String) { guard !busy else { return }; persist(profiles.filter { $0.id != id }) }
-    private func persist(_ updated: [DroneProfile]) {
+    func save(_ profile: DroneProfile) {
+        do { try saveProfile(profile) }
+        catch { recordOperationFailure(error) }
+    }
+    func remove(_ id: String) {
+        guard !busy else { return }
+        do { try persist(profiles.filter { $0.id != id }) }
+        catch { recordOperationFailure(error) }
+    }
+    private func persist(_ updated: [DroneProfile]) throws {
         do {
             try JSONEncoder().encode(updated).write(to: support.appendingPathComponent("drone-profiles.json"), options: .atomic)
-            profiles = updated
-            // Saving settings never imports immediately. Use Import now or the next connection.
-        } catch { message = "Cannot save settings: \(error.localizedDescription)"; hasError = true }
+        } catch { throw ImportFailure("Cannot save settings: \(error.localizedDescription)") }
+        profiles = updated
+    }
+    private func reloadReceipts() {
+        do { receipts = try ImportReceipt.loadRecent(in: support) }
+        catch { LogManager.shared.log("Could not read import receipts: \(error.localizedDescription)") }
     }
     func cancel() { cancellation?.cancel(); message = "Stopping safely. Completed files are already saved." }
-    func openFolder() { if let lastFolder { NSWorkspace.shared.open(lastFolder) } }
+    private var lastFolderReceipt: ImportReceipt?
+    func openFolder() {
+        do { try lastFolderReceipt?.reveal() }
+        catch { recordOperationFailure(error) }
+    }
     func openLog() { NSWorkspace.shared.open(support.appendingPathComponent("imports.log")) }
 
     func blocksEject(_ url: URL) -> Bool {
+        if additionalEjectBlocker?(url) == true { return true }
         if busy {
-            if url == sourceRoot || url == destinationRoot { return true }
+            if url == sourceRoot || url == destinationRoot || url == secondaryDestinationRoot { return true }
             if let device = ImportVolumes.usbDeviceID(url),
-               [sourceRoot, destinationRoot].compactMap({ $0 }).contains(where: { ImportVolumes.usbDeviceID($0) == device }) { return true }
-            if let key = ImportVolumes.physicalID(url), protectedPhysicalIDs.contains(key) { return true }
+               [sourceRoot, destinationRoot, secondaryDestinationRoot].compactMap({ $0 }).contains(where: { ImportVolumes.usbDeviceID($0) == device }) { return true }
+            if !protectedPhysicalIDs.isDisjoint(with: ImportVolumes.reservationKeys(url)) { return true }
         }
         return false
     }
-    func reserveManualEject(_ url: URL) -> Bool {
-        let key = ImportVolumes.physicalID(url) ?? url.path
-        guard !blocksEject(url), !manualOperations.contains(key) else { return false }
-        manualOperations.insert(key); return true
+    func reserveManualEject(_ urls: [URL]) -> Set<String>? {
+        let keys = Set(urls.flatMap(ImportVolumes.reservationKeys))
+        guard !urls.contains(where: blocksEject), manualOperations.isDisjoint(with: keys) else { return nil }
+        manualOperations.formUnion(keys)
+        return keys
     }
-    func recordOperationFailure(_ error: Error) {
+
+    func isReservedForEject(_ keys: Set<String>) -> Bool {
+        !manualOperations.isDisjoint(with: keys)
+    }
+    func recordOperationFailure(_ error: Error, target: EjectVolumeSnapshot? = nil) {
         guard !busy else { LogManager.shared.log(error.localizedDescription); return }
         hasError = true; message = error.localizedDescription
+        ejectIssueTarget = target
         progress = ImportProgress(phase: "Needs attention")
     }
-    func recordManualEject(_ volume: URL, error: Error?) {
-        guard !busy else { return }
-        hasError = error != nil
-        message = error.map { "Could not eject \(volume.lastPathComponent): \($0.localizedDescription)" } ?? "\(volume.lastPathComponent): safe to unplug."
-        // The volume may already be gone; reset success on the next mount event as well.
-        progress = ImportProgress(phase: error == nil ? "Ejected" : "Needs attention")
+    func recordManualEject(_ volume: URL, volumeIDs: Set<String>) {
+        guard !busy, !needsAttention else { return }
+        ejectedVolumeIDs = volumeIDs
+        hasError = false
+        message = "\(volume.lastPathComponent): safe to unplug."
+        progress = ImportProgress(phase: "Ejected")
     }
-    func finishManualEject(_ key: String) { manualOperations.remove(key); refresh() }
+
+    private func clearEjectedStatusIfReconnected(_ volume: URL) {
+        // A stale volume list, unrelated mount, or delayed unmount must not replace a successful eject message.
+        guard !busy, progress.phase == "Ejected", !ejectedVolumeIDs.isEmpty,
+              let id = try? ImportVolumes.identity(volume), ejectedVolumeIDs.contains(id),
+              (try? ImportVolumes.root(volume).standardizedFileURL) == volume.standardizedFileURL else { return }
+        ejectedVolumeIDs.removeAll()
+        message = "Device connected again. Eject it before unplugging."
+        progress = ImportProgress(phase: "Ready")
+    }
+    func finishManualEject(_ keys: Set<String>) { manualOperations.subtract(keys); refresh() }
 
     func refresh() {
         volumes = ImportVolumes.mounted().filter {
@@ -154,11 +225,6 @@ import UserNotifications
             return v.volumeIsInternal != true || v.volumeIsRemovable == true || v.volumeIsEjectable == true
         }
         let ids = Set(volumes.compactMap { try? ImportVolumes.identity($0) })
-        if !busy, (completedEjectID.map { ids.contains($0) } ?? false) || (!ids.subtracting(mountedIDs).isEmpty && progress.phase == "Ejected") {
-            self.completedEjectID = nil
-            message = "Device connected again. Eject it before unplugging."
-            progress = ImportProgress(phase: "Ready")
-        }
         attempted.subtract(mountedIDs.subtracting(ids)); mountedIDs = ids
         guard !busy else { return }
         for profile in profiles where profile.resolved(using: ImportDefaults()).enabled && !attempted.contains(profile.id) {
@@ -175,16 +241,20 @@ import UserNotifications
             message = "Connect \(profile.name) first."; hasError = true
             progress = ImportProgress(phase: "Needs attention"); return
         }
-        start(profile, source: source)
+        start(profile, source: source, previewRequested: true)
     }
 
-    private func start(_ storedProfile: DroneProfile, source: URL) {
+    private func recordAttempt(_ id: String, on source: URL) {
+        attempted.insert(id)
+        attemptedSources[source.standardizedFileURL] = id
+    }
+
+    private func start(_ storedProfile: DroneProfile, source: URL, previewRequested: Bool = false) {
         // Freeze defaults for the whole operation, including its final eject choice.
         let profile = storedProfile.resolved(using: ImportDefaults())
-        clearCompletions(for: source)
         let connection = connections[source] ?? UUID()
         connections[source] = connection
-        attempted.insert(profile.id)
+        if !previewRequested { recordAttempt(profile.id, on: source) }
         #if !APP_STORE
         let legacy = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/O4 Media Importer/enabled")
         if FileManager.default.fileExists(atPath: legacy.path) {
@@ -193,159 +263,152 @@ import UserNotifications
         }
         #endif
         do {
-            #if APP_STORE
-            guard let bookmark = profile.sourceBookmark else { throw ImportFailure("Choose the media folder again to grant access.") }
-            // Trash is outside the selected media folder. Never broaden access silently.
-            let trashAccess = profile.recoverTrash ? try CardAccess.shared.open(source) : nil
-            let sourceAccess = try ScopedFolder(bookmark)
-            let destinationAccess = try ScopedFolder(profile.destinationBookmark)
-            let media = sourceAccess.url
-            let destination = destinationAccess.url
-            guard try ImportVolumes.identity(media) == profile.id,
-                  try ImportVolumes.root(media).standardizedFileURL == source.standardizedFileURL,
-                  MediaImportEngine.isWithin(media, source) else {
-                throw ImportFailure("The authorized media folder no longer belongs to this device. Choose it again.")
+            let locations = try ImportLocations(source: source, profile: storedProfile, recoverTrash: profile.recoverTrash)
+            let current = locations.refreshedProfile
+            if current != storedProfile { try saveProfile(current) }
+            let destination = locations.working.url
+            let media = locations.media
+            let destinationBookmark = current.destinationBookmark
+            let originalSourceDisk = ImportVolumes.physicalID(source)
+            let diskKeys = Set(locations.volumes.flatMap(ImportVolumes.reservationKeys))
+            guard manualOperations.isDisjoint(with: diskKeys) else {
+                throw ImportFailure("A disk is being ejected. Reconnect it before importing.")
             }
-            if sourceAccess.refreshedBookmark != nil || destinationAccess.refreshedBookmark != nil {
-                var updated = storedProfile
-                updated.sourceBookmark = sourceAccess.refreshedBookmark ?? bookmark
-                updated.destinationBookmark = destinationAccess.refreshedBookmark ?? profile.destinationBookmark
-                updated.mediaPath = String(media.path.dropFirst(source.path.count + 1))
-                updated.destinationLabel = destination.path
-                save(updated)
-                guard profiles.contains(updated) else { throw ImportFailure("Cannot save refreshed folder permissions. Import stopped.") }
-            }
-            #else
-            var stale = false
-            let destination = try URL(resolvingBookmarkData: profile.destinationBookmark, options: [.withoutUI, .withoutMounting], bookmarkDataIsStale: &stale)
-            let accessed = destination.startAccessingSecurityScopedResource()
-            #endif
-            do {
-                let destinationVolume = try ImportVolumes.root(destination)
-                guard try ImportVolumes.identity(destination) == profile.destinationVolumeID else { throw ImportFailure("The selected destination drive is unavailable or changed.") }
-                guard try ImportVolumes.identity(source) != profile.destinationVolumeID,
-                      ImportVolumes.physicalID(source) != ImportVolumes.physicalID(destinationVolume) else {
-                    throw ImportFailure("Choose a destination on a different disk from the device.")
+            sourceRoot = source
+            destinationRoot = locations.workingVolume
+            secondaryDestinationRoot = locations.backupVolume
+            protectedPhysicalIDs = diskKeys
+            busy = true; hasError = false; activeName = profile.name; message = "Preparing import"; progress = ImportProgress(phase: "Scanning")
+            let token = ImportCancellation(); cancellation = token
+            let logURL = support.appendingPathComponent("imports.log")
+            queue.async {
+                let validate: () throws -> Void = {
+                    try token.check()
+                    try locations.validate()
                 }
-                #if !APP_STORE
-                let destinationBookmark: Data
-                if stale {
-                    // A stale bookmark still resolves: the folder was renamed or moved, or the drive
-                    // came back at another path. The checks above prove it is on the enrolled drive,
-                    // so renew the bookmark as the Store edition does instead of stopping the import.
-                    guard let fresh = try? destination.bookmarkData(options: [.withSecurityScope], includingResourceValuesForKeys: nil, relativeTo: nil) else {
-                        throw ImportFailure("Choose the destination folder again to refresh its permission.")
-                    }
-                    var updated = storedProfile
-                    updated.destinationBookmark = fresh; updated.destinationLabel = destination.path
-                    save(updated)
-                    guard profiles.contains(updated) else { throw ImportFailure("Cannot save the refreshed destination folder. Import stopped.") }
-                    destinationBookmark = fresh
-                } else { destinationBookmark = profile.destinationBookmark }
-                #else
-                let destinationBookmark = profile.destinationBookmark
-                #endif
-                #if !APP_STORE
-                let media = source.appendingPathComponent(profile.mediaPath).standardizedFileURL
-                guard MediaImportEngine.isWithin(media, source),
-                      !profile.mediaPath.split(separator: "/").contains(".."), !profile.mediaPath.hasPrefix("/") else {
-                    throw ImportFailure("Choose a media folder inside the device.")
+                let audit: (String) throws -> Void = { line in
+                    let text = "\(ISO8601DateFormatter().string(from: Date())) \(line)\n"
+                    if !FileManager.default.fileExists(atPath: logURL.path) { FileManager.default.createFile(atPath: logURL.path, contents: nil) }
+                    let h = try FileHandle(forWritingTo: logURL); defer { try? h.close() }
+                    try h.seekToEnd(); try h.write(contentsOf: Data(text.utf8)); try h.synchronize()
                 }
-                #endif
-                let originalSourceDisk = ImportVolumes.physicalID(source)
-                let diskKeys = Set([originalSourceDisk ?? source.path, ImportVolumes.physicalID(destinationVolume) ?? destinationVolume.path])
-                guard manualOperations.isDisjoint(with: diskKeys) else { throw ImportFailure("A disk is being ejected. Reconnect it before importing.") }
-                let releaseAccess: @Sendable () -> Void = {
-                    #if APP_STORE
-                    sourceAccess.close(); destinationAccess.close(); trashAccess?.close()
-                    #else
-                    if accessed { destination.stopAccessingSecurityScopedResource() }
-                    #endif
-                }
-                sourceRoot = source; destinationRoot = destinationVolume; protectedPhysicalIDs = diskKeys
-                busy = true; hasError = false; activeName = profile.name; message = "Preparing import"; progress = ImportProgress(phase: "Scanning")
-                let token = ImportCancellation(); cancellation = token
-                let logURL = support.appendingPathComponent("imports.log")
-                queue.async {
-                    let validate: () throws -> Void = {
-                        try token.check()
-                        guard try ImportVolumes.identity(source) == profile.id,
-                              try ImportVolumes.root(source).standardizedFileURL == source.standardizedFileURL,
-                              try ImportVolumes.identity(destination) == profile.destinationVolumeID,
-                              try ImportVolumes.root(destination).standardizedFileURL == destinationVolume.standardizedFileURL else {
-                            throw ImportFailure("A source or destination volume disconnected or changed. Remaining originals were kept.")
+                var lastReport = Date.distantPast
+                var lastPhase = ""
+                var engine = MediaImportEngine(source: source, mediaFolder: media, destination: destination,
+                    deleteOriginals: profile.deleteOriginals, recoverTrash: profile.recoverTrash, cancellation: token,
+                    validate: validate, report: { value in
+                        // A native UI update at most ten times per second keeps large transfers lightweight.
+                        if value.phase != lastPhase || Date().timeIntervalSince(lastReport) >= 0.1 || value.completed == value.total {
+                            lastReport = Date(); lastPhase = value.phase
+                            DispatchQueue.main.async { self.progress = value }
                         }
-                    }
-                    let audit: (String) throws -> Void = { line in
-                        let text = "\(ISO8601DateFormatter().string(from: Date())) \(line)\n"
-                        if !FileManager.default.fileExists(atPath: logURL.path) { FileManager.default.createFile(atPath: logURL.path, contents: nil) }
-                        let h = try FileHandle(forWritingTo: logURL); defer { try? h.close() }
-                        try h.seekToEnd(); try h.write(contentsOf: Data(text.utf8)); try h.synchronize()
-                    }
-                    var lastReport = Date.distantPast
-                    var lastPhase = ""
-                    let engine = MediaImportEngine(source: source, mediaFolder: media, destination: destination,
-                        deleteOriginals: profile.deleteOriginals, recoverTrash: profile.recoverTrash, cancellation: token,
-                        validate: validate, report: { value in
-                            // A native UI update at most ten times per second keeps large transfers lightweight.
-                            if value.phase != lastPhase || Date().timeIntervalSince(lastReport) >= 0.1 || value.completed == value.total {
-                                lastReport = Date(); lastPhase = value.phase
-                                DispatchQueue.main.async { self.progress = value }
-                            }
-                        }, audit: audit, videosOnly: profile.videosOnly ?? false, cleanLayout: profile.cleanLayout ?? false, sourceIdentifier: profile.id, includePreviews: profile.includePreviews ?? true)
-                    do {
-                        let result = try engine.run()
-                        try validate()
-                        try audit("Completed \(result.files) files, \(result.bytes) bytes")
-                        DispatchQueue.main.async {
-                            self.lastFolder = result.files > 0 ? result.folder : destination
-                            let importNote = (result.note.isEmpty ? "" : " " + result.note)
-                            let completion = result.hasSelectedMedia
-                                ? "\(profile.name): \(result.files) files imported and verified."
-                                : "\(profile.name): no media found matching your import options."
-                            let completionID = UUID().uuidString
-                            let entry = ImportCompletion(id: completionID, source: source, volumeID: profile.id,
-                                physicalID: originalSourceDisk, connection: connection, deviceName: profile.name,
-                                hasMedia: result.hasSelectedMedia, folder: self.lastFolder!,
-                                destinationBookmark: destinationBookmark, destinationVolumeID: profile.destinationVolumeID)
-                            #if !APP_STORE
-                            if !result.verifiedMedia.isEmpty {
-                                let batch = QuickShareImport(id: completionID, profileID: profile.id, deviceName: profile.name,
-                                    date: Date(), folder: result.folder, destinationBookmark: destinationBookmark,
-                                    destinationVolumeID: profile.destinationVolumeID, originals: result.verifiedMedia)
-                                self.completedImports.insert(batch, at: 0)
-                                self.completedImports = Array(self.completedImports.prefix(20))
-                                do { try QuickShareImport.save(self.completedImports, to: self.support.appendingPathComponent("completed-imports.json")) }
-                                catch { self.logEjectEvent("Import verified; could not save Quick Share history: \(error.localizedDescription)") }
-                            }
-                            #endif
-                            releaseAccess()
-                            guard profile.autoEject, self.connections[source] == connection else {
-                                self.finish(error: nil, message: completion + " Device remains connected." + importNote)
+                    }, audit: audit, videosOnly: profile.videosOnly ?? false, cleanLayout: profile.cleanLayout ?? false, sourceIdentifier: profile.id, includePreviews: profile.includePreviews ?? true)
+                engine.secondaryDestination = locations.backup?.url
+                var receipt = ImportReceipt(profile: current)
+                var receiptStarted = false
+                do {
+                    var approved: MediaImportEngine.Preview?
+                    if previewRequested {
+                        if try engine.hasInterruptedRemovals() {
+                            guard DispatchQueue.main.sync(execute: { ImportPreviewPrompt.confirmRecovery(device: profile.name) }) else {
+                                DispatchQueue.main.async {
+                                    locations.close()
+                                    if profile.enabled, self.connections[source] == connection { self.recordAttempt(profile.id, on: source) }
+                                    self.finish(error: nil, message: "Import cancelled before restoring originals.", notify: false)
+                                }
                                 return
                             }
-                            self.removeNotifications(self.completions.insert(entry))
-                            self.updatePendingEjects()
-                            // Release import reservations before presenting the eject choice.
-                            self.finish(error: nil, message: completion + " Device remains connected." + importNote,
-                                        notify: false, refreshDevices: false)
-                            self.showEjectPrompt(entry)
-                            self.refresh()
+                            try engine.restoreInterruptedRemovals()
+                        }
+                        let preview = try engine.preview()
+                        try validate()
+                        let choice = DispatchQueue.main.sync { ImportPreviewPrompt.choose(preview, profile: current) }
+                        guard choice != .cancel else {
+                            DispatchQueue.main.async {
+                                locations.close()
+                                if profile.enabled, self.connections[source] == connection { self.recordAttempt(profile.id, on: source) }
+                                self.finish(error: nil, message: "Import cancelled at preview.", notify: false)
+                            }
+                            return
+                        }
+                        engine.keepAllSources = choice == .copyOnly
+                        approved = preview
+                    }
+                    try validate()
+                    try DispatchQueue.main.sync {
+                        guard self.connections[source] == connection else { throw ImportFailure("The device connection changed. Review this import again.") }
+                        self.clearCompletions(for: source)
+                        self.recordAttempt(profile.id, on: source)
+                    }
+                    try receipt.write(in: self.support)
+                    receiptStarted = true
+                    engine.reportCounts = { counts in
+                        receipt.update(counts)
+                        try receipt.write(in: self.support)
+                    }
+                    let result = try engine.run(approvedPreview: approved)
+                    try validate()
+                    receipt.outcome = .completed
+                    if result.files > 0 { receipt.datedFolder = result.folder.lastPathComponent }
+                    receipt.detail = result.note
+                    try receipt.write(in: self.support)
+                    try audit("Completed \(result.files) files, \(result.bytes) bytes")
+                    let completedReceipt = receipt
+                    DispatchQueue.main.async {
+                        self.reloadReceipts()
+                        self.lastFolderReceipt = completedReceipt
+                        self.lastFolder = result.files > 0 ? result.folder : destination
+                        let importNote = (result.note.isEmpty ? "" : " " + result.note)
+                        let completion = result.hasSelectedMedia
+                            ? "\(profile.name): \(result.newFiles) new, \(result.reusedFiles) already saved and verified. \(result.removedFiles) originals removed."
+                            : "\(profile.name): no media found matching your import options."
+                        let completionID = UUID().uuidString
+                        let entry = ImportCompletion(id: completionID, source: source, volumeID: profile.id,
+                            physicalID: originalSourceDisk, connection: connection, deviceName: profile.name,
+                            hasMedia: result.hasSelectedMedia, folder: self.lastFolder!,
+                            destinationBookmark: destinationBookmark, destinationVolumeID: profile.destinationVolumeID)
+                        #if !APP_STORE
+                        if !result.verifiedMedia.isEmpty {
+                            let batch = QuickShareImport(id: completionID, profileID: profile.id, deviceName: profile.name,
+                                date: Date(), folder: result.folder, destinationBookmark: destinationBookmark,
+                                destinationVolumeID: profile.destinationVolumeID, originals: result.verifiedMedia,
+                                relativeFolderPath: QuickShareImport.relativePath(result.folder, within: destination))
+                            self.completedImports.insert(batch, at: 0)
+                            self.completedImports = Array(self.completedImports.prefix(20))
+                            do { try QuickShareImport.save(self.completedImports, to: self.support.appendingPathComponent("completed-imports.json")) }
+                            catch { self.logEjectEvent("Import verified; could not save Quick Share history: \(error.localizedDescription)") }
+                        }
+                        #endif
+                        locations.close()
+                        guard profile.autoEject, self.connections[source] == connection else {
+                            self.finish(error: nil, message: completion + " Device remains connected." + importNote)
+                            return
+                        }
+                        self.removeNotifications(self.completions.insert(entry))
+                        self.updatePendingEjects()
+                        // Release import reservations before presenting the eject choice.
+                        self.finish(error: nil, message: completion + " Device remains connected." + importNote,
+                                    notify: false, refreshDevices: false)
+                        self.showEjectPrompt(entry)
+                        self.refresh()
 
-                        }
-                    } catch {
-                        try? audit("Stopped: \(error.localizedDescription)")
-                        DispatchQueue.main.async {
-                            releaseAccess()
-                            self.finish(error: error, message: error.localizedDescription)
-                        }
+                    }
+                } catch {
+                    var failure = error.localizedDescription
+                    if receiptStarted {
+                        receipt.outcome = .stopped
+                        receipt.detail = failure
+                        do { try receipt.write(in: self.support) }
+                        catch { failure += " The receipt could not be updated: \(error.localizedDescription)" }
+                    }
+                    let failureMessage = failure
+                    try? audit("Stopped: \(error.localizedDescription)")
+                    DispatchQueue.main.async {
+                        locations.close()
+                        self.reloadReceipts()
+                        self.finish(error: error, message: failureMessage)
                     }
                 }
-            } catch {
-                #if !APP_STORE
-                if accessed { destination.stopAccessingSecurityScopedResource() }
-                #endif
-                throw error
             }
         } catch {
             waiting.insert(profile.id); hasError = true; activeName = profile.name
@@ -369,6 +432,21 @@ import UserNotifications
         updatePendingEjects()
     }
 
+    func pendingEjectImports(in urls: [URL], excluding source: URL) -> [String] {
+        pendingEjectProfiles(in: urls, excluding: source).map { $0.profile.name }
+    }
+
+    private func pendingEjectProfiles(in urls: [URL], excluding source: URL) -> [(profile: DroneProfile, url: URL)] {
+        let members = urls.filter { $0.standardizedFileURL != source.standardizedFileURL }
+            .compactMap { url in (try? ImportVolumes.identity(url)).map { (id: $0, url: url) } }
+        let defaults = ImportDefaults()
+        return profiles.compactMap { profile in
+            guard !attempted.contains(profile.id), profile.resolved(using: defaults).enabled,
+                  let member = members.first(where: { $0.id == profile.id }) else { return nil }
+            return (profile, member.url)
+        }
+    }
+
     private func showEjectPrompt(_ entry: ImportCompletion) {
         guard completions.entries[entry.id] != nil else { return }
         #if !APP_STORE
@@ -379,57 +457,211 @@ import UserNotifications
         let offersQuickShare = false
         let gyroflowFirst = false
         #endif
-        if !ImportVolumes.otherStorageSources(entry.source).isEmpty {
-            do {
-                let plan = try USBStorageUnmountPlan(source: entry.source)
-                var expectedConnections: [URL: UUID] = [:]
-                for member in plan.members {
-                    let token = connections[member.url] ?? UUID()
-                    connections[member.url] = token
-                    expectedConnections[member.url] = token
+        do {
+            let snapshot = try EjectVolumeSnapshot(entry.source)
+            let disk = try DiskEjectSnapshot(source: snapshot)
+            let usb = ImportVolumes.otherStorageSources(entry.source).isEmpty
+                ? nil : try USBStorageUnmountPlan(source: entry.source)
+            let urls = usb?.members.map(\.url) ?? disk.members.map(\.url)
+            let expected = Dictionary(uniqueKeysWithValues: urls.map { ($0.standardizedFileURL, ejectConnectionID(for: $0)) })
+            let pending = pendingEjectImports(in: urls, excluding: entry.source)
+            let names = urls.count > 1 ? urls.map(\.lastPathComponent) : []
+            let alert = ImportEjectPrompt.make(hasMedia: entry.hasMedia, deviceName: entry.deviceName,
+                sourceName: entry.source.lastPathComponent, storageSources: names, pendingImports: pending,
+                quickShare: offersQuickShare, gyroflowFirst: gyroflowFirst)
+            NSApp.activate()
+            let choice = alert.runModal()
+            if choice == .alertSecondButtonReturn {
+                guard expected.allSatisfy({ ejectConnectionID(for: $0.key) == $0.value }) else {
+                    throw ImportFailure("A storage volume reconnected. Check the connected volumes before ejecting.")
                 }
-                let alert = ImportEjectPrompt.make(hasMedia: entry.hasMedia,
-                    deviceName: entry.deviceName, sourceName: entry.source.lastPathComponent,
-                    storageSources: plan.members.map { $0.url.lastPathComponent }, quickShare: offersQuickShare, gyroflowFirst: gyroflowFirst)
-                NSApp.activate()
-                let choice = alert.runModal()
-                if choice == .alertSecondButtonReturn {
-                    ejectCameraStorage(entry, plan: plan, expectedConnections: expectedConnections)
+                if !pending.isEmpty {
+                    if let usb { try usb.validate(remaining: urls) }
+                    else { try disk.validate() }
+                    guard !busy else { return }
+                    for next in pendingEjectProfiles(in: urls, excluding: entry.source) {
+                        start(next.profile, source: next.url)
+                        if busy { break }
+                    }
+                } else if let usb {
+                    ejectCameraStorage(entry, plan: usb, expectedConnections: expected)
+                } else {
+                    try disk.validate()
+                    performCompletedEject(entry, disk: disk)
                 }
-                #if !APP_STORE
-                if choice == .alertThirdButtonReturn {
-                    if gyroflowFirst { openImportedFolder(entry.id) }
-                    else { quickShareCompletedImport(entry.id, returnToEject: true) }
-                }
-                #endif
-            } catch { recordOperationFailure(error) }
-            return
-        }
-        let alert = ImportEjectPrompt.make(hasMedia: entry.hasMedia, deviceName: entry.deviceName, quickShare: offersQuickShare, gyroflowFirst: gyroflowFirst)
-        NSApp.activate()
-        let choice = alert.runModal()
-        if choice == .alertSecondButtonReturn { ejectCompletedImport(entry.id) }
-        #if !APP_STORE
-        if choice == .alertThirdButtonReturn {
-            if gyroflowFirst { openImportedFolder(entry.id) }
-            else { quickShareCompletedImport(entry.id, returnToEject: true) }
-        }
-        #endif
+            }
+            #if !APP_STORE
+            if choice == .alertThirdButtonReturn {
+                if gyroflowFirst { openImportedFolder(entry.id) }
+                else { quickShareCompletedImport(entry.id, returnToEject: true) }
+            }
+            #endif
+        } catch { recordOperationFailure(error, target: try? EjectVolumeSnapshot(entry.source)) }
     }
 
     #if !APP_STORE
-    func openImportedFolder(_ id: String) {
-        guard !busy, let batch = completedImports.first(where: { $0.id == id }),
-              quickShareProfile(for: id)?.sharingCamera == .djiO4Pro else { return }
-        guard FileManager.default.fileExists(atPath: batch.folder.path) else {
-            message = "The imported folder is unavailable. Connect the destination drive and try again."
-            return
+    nonisolated private static func quickShareFolder(_ batch: QuickShareImport) throws -> (destination: URL, folder: URL, accessed: Bool) {
+        var stale = false
+        let destination = try URL(resolvingBookmarkData: batch.destinationBookmark,
+            options: [.withoutUI, .withoutMounting], bookmarkDataIsStale: &stale)
+        let accessed = destination.startAccessingSecurityScopedResource()
+        do {
+            let folder = try batch.resolveFolder(in: destination)
+            guard try ImportVolumes.identity(destination) == batch.destinationVolumeID,
+                  try ImportVolumes.identity(folder) == batch.destinationVolumeID else {
+                throw ImportFailure("The saved import destination changed. Reconnect the original drive or relink the imported folder.")
+            }
+            return (destination, folder, accessed)
+        } catch {
+            if accessed { destination.stopAccessingSecurityScopedResource() }
+            throw error
         }
-        guard NSWorkspace.shared.open(batch.folder) else {
-            message = "Could not open the imported folder."
-            return
+    }
+
+    private func quickShareLocation(_ batch: QuickShareImport) throws -> (destination: URL, location: QuickShareImport.Location, accessed: Bool) {
+        let (destination, folder, accessed) = try Self.quickShareFolder(batch)
+        do {
+            return (destination, try batch.location(relinkedTo: folder), accessed)
+        } catch {
+            if accessed { destination.stopAccessingSecurityScopedResource() }
+            throw error
         }
-        message = "Import folder opened. Stabilize O4 Pro clips in Gyroflow before using Quick Share. Apply the LUT in Gyroflow or Quick Share; recognized Gyroflow LUT exports keep their existing colors."
+    }
+
+    func quickShareFolderState(_ batch: QuickShareImport) async -> QuickShareImport.FolderState {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                do {
+                    let (destination, folder, accessed) = try Self.quickShareFolder(batch)
+                    defer { if accessed { destination.stopAccessingSecurityScopedResource() } }
+                    let copies = folder.appendingPathComponent("Sharing Copies", isDirectory: true)
+                    var directory: ObjCBool = false
+                    let available = (try? MediaImportEngine.checkPath(copies)) != nil
+                        && FileManager.default.fileExists(atPath: copies.path, isDirectory: &directory) && directory.boolValue
+                    continuation.resume(returning: .available(sharingCopiesExist: available))
+                } catch {
+                    continuation.resume(returning: .offline)
+                }
+            }
+        }
+    }
+
+    func openImportedFolder(_ id: String, sharing: Bool = false) {
+        guard !busy, let batch = completedImports.first(where: { $0.id == id }) else { return }
+        do {
+            let (destination, importedFolder, accessed) = try Self.quickShareFolder(batch)
+            defer { if accessed { destination.stopAccessingSecurityScopedResource() } }
+            let folder = sharing ? importedFolder.appendingPathComponent("Sharing Copies", isDirectory: true) : importedFolder
+            try MediaImportEngine.checkPath(folder)
+            var directory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: folder.path, isDirectory: &directory), directory.boolValue else {
+                throw ImportFailure("Sharing Copies will appear after the first successful Quick Share.")
+            }
+            guard NSWorkspace.shared.open(folder) else { throw ImportFailure("Could not open the imported folder.") }
+        } catch {
+            recordOperationFailure(error)
+        }
+    }
+
+    func inspectQuickShare(_ batch: QuickShareImport, includeLUT: Bool = true) async throws -> QuickShareInspection {
+        guard let profile = quickShareProfile(for: batch.id), completedImports.contains(batch) else {
+            throw ImportFailure("This completed import is no longer available.")
+        }
+        let (destination, location, accessed) = try quickShareLocation(batch)
+        defer { if accessed { destination.stopAccessingSecurityScopedResource() } }
+        let camera = profile.sharingCamera ?? .luna
+        let tools = try EasyShareTools.installed()
+        let volumeID = batch.destinationVolumeID
+        let token = ImportCancellation()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                queue.async {
+                    do {
+                        let engine = EasyShareEngine(tools: tools, preset: .hd, color: .standard,
+                            camera: camera, cancellation: token, validate: {
+                                guard try ImportVolumes.identity(location.folder) == volumeID else {
+                                    throw ImportFailure("The saved import destination disconnected while checking clips.")
+                                }
+                            }, report: { _ in }, audit: { _ in })
+                        let clips = try engine.availableClips(originals: location.originals, folder: location.folder)
+                        let lutReady = includeLUT && (try? EasyShareTools.validateLUT(tools.lutURL(for: camera.logColor), color: camera.logColor)) != nil
+                        continuation.resume(returning: QuickShareInspection(clips: clips, lutReady: lutReady))
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
+                }
+            }
+        } onCancel: {
+            token.cancel()
+        }
+    }
+
+    func relinkQuickShare(_ id: String) {
+        guard !busy, let batch = completedImports.first(where: { $0.id == id }) else { return }
+        let panel = FolderSelectionPanel.make()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Relink Import"
+        panel.message = "Choose the folder containing this import's original files."
+        guard panel.runModal() == .OK, let selected = panel.url, !busy else { return }
+        do {
+            let folder = selected.resolvingSymlinksInPath()
+            let accessed = folder.startAccessingSecurityScopedResource()
+            do {
+                let location = try batch.location(relinkedTo: folder)
+                let root = try ImportVolumes.root(folder)
+                let volumeID = try ImportVolumes.identity(folder)
+                let keys = ImportVolumes.reservationKeys(root)
+                guard manualOperations.isDisjoint(with: keys) else {
+                    throw ImportFailure("The selected destination is being ejected. Reconnect it and try again.")
+                }
+                let bookmark = try folder.bookmarkData(options: [.withSecurityScope], includingResourceValuesForKeys: nil, relativeTo: nil)
+                let token = ImportCancellation()
+                busy = true; hasError = false; activeName = batch.deviceName; cancellation = token
+                destinationRoot = root; sourceRoot = nil; protectedPhysicalIDs = keys
+                progress = ImportProgress(phase: "Relinking Quick Share")
+                message = "Checking verified originals in the selected folder."
+                queue.async {
+                    let result = Result {
+                        for item in location.originals {
+                            try token.check()
+                            try MediaImportEngine.checkPath(item.url)
+                            guard try ImportVolumes.identity(item.url) == volumeID,
+                                  try MediaImportEngine.hash(item.url, cancellation: token) == item.sha256 else {
+                                throw ImportFailure("The selected folder does not contain the verified original \(item.url.lastPathComponent).")
+                            }
+                        }
+                        try token.check()
+                        guard try ImportVolumes.identity(folder) == volumeID, ImportVolumes.reservationKeys(root) == keys else {
+                            throw ImportFailure("The selected destination disconnected while relinking.")
+                        }
+                        return batch.relinked(to: location, bookmark: bookmark, volumeID: volumeID)
+                    }
+                    DispatchQueue.main.async {
+                        if accessed { folder.stopAccessingSecurityScopedResource() }
+                        do {
+                            let updated = try result.get()
+                            guard let index = self.completedImports.firstIndex(of: batch) else {
+                                throw ImportFailure("The completed import is no longer available.")
+                            }
+                            var imports = self.completedImports
+                            imports[index] = updated
+                            try QuickShareImport.save(imports, to: self.support.appendingPathComponent("completed-imports.json"))
+                            self.completedImports = imports
+                            self.finish(error: nil, message: "Quick Share relinked to the verified import folder.")
+                        } catch {
+                            self.finish(error: error, message: "Could not relink Quick Share: \(error.localizedDescription)")
+                        }
+                    }
+                }
+            } catch {
+                if accessed { folder.stopAccessingSecurityScopedResource() }
+                throw error
+            }
+        } catch {
+            recordOperationFailure(error)
+        }
     }
 
     func quickShareCompletedImport(_ id: String, returnToEject: Bool = false) {
@@ -437,19 +669,6 @@ import UserNotifications
               let profile = quickShareProfile(for: id) else { return }
         NSApp.activate()
         let camera = profile.sharingCamera ?? .luna
-        if camera == .djiO4Pro {
-            let masters = batch.originals.map(\.url).filter {
-                $0.deletingPathExtension().lastPathComponent.range(of: #"^DJI_\d{14}_\d{4}_D$"#, options: .regularExpression) != nil
-            }
-            let missing = masters.filter { master in
-                let output = master.deletingLastPathComponent().appendingPathComponent(master.deletingPathExtension().lastPathComponent + "_stabilized.mp4")
-                return !FileManager.default.fileExists(atPath: output.path)
-            }
-            if !missing.isEmpty {
-                message = "Finish these O4 Pro videos in Gyroflow first: \(missing.map(\.lastPathComponent).joined(separator: ", ")). Export beside the originals with the default _stabilized.mp4 name, then choose Quick Share."
-                return
-            }
-        }
         guard let choice = QuickSharePrompt.choose(deviceName: batch.deviceName,
             preset: profile.sharingPreset ?? .hd, color: profile.sharingColor ?? camera.logColor, camera: camera) else { return }
         createQuickShare(batch, preset: choice.preset, color: choice.color, returnToEject: returnToEject)
@@ -457,45 +676,32 @@ import UserNotifications
 
     /// Called only after a manual Quick Share choice. Never invoked by start/refresh/importNow.
     func createQuickShare(_ batch: QuickShareImport, preset: EasySharePreset, color: EasyShareColor,
-                          returnToEject: Bool = false) {
-        guard !busy, completedImports.contains(batch), let profile = quickShareProfile(for: batch.id) else { return }
+                          returnToEject: Bool = false, selections: [URL: EasyShareColor]? = nil) {
+        guard !busy, completedImports.contains(batch), let profile = quickShareProfile(for: batch.id),
+              selections?.isEmpty != true else { return }
         let camera = profile.sharingCamera ?? .luna
         do {
-            var stale = false
-            let destination = try URL(resolvingBookmarkData: batch.destinationBookmark,
-                options: [.withoutUI, .withoutMounting], bookmarkDataIsStale: &stale)
-            // A stale bookmark still resolves. The folder and volume checks below decide whether the
-            // saved import is still where it was, so staleness alone does not block Quick Share.
-            let accessed = destination.startAccessingSecurityScopedResource()
+            let (destination, location, accessed) = try quickShareLocation(batch)
             do {
-                try MediaImportEngine.checkPath(batch.folder)
                 let volume = try ImportVolumes.root(destination)
-                let physical = ImportVolumes.physicalID(volume)
-                let key = physical ?? volume.path
-                guard MediaImportEngine.isWithin(batch.folder, destination),
-                      try ImportVolumes.identity(destination) == batch.destinationVolumeID,
-                      try ImportVolumes.identity(batch.folder) == batch.destinationVolumeID else {
-                    throw ImportFailure("The saved import destination is disconnected or changed.")
-                }
-                guard !manualOperations.contains(key) else { throw ImportFailure("The import destination is being ejected. Reconnect it before making Quick Share copies.") }
+                let keys = ImportVolumes.reservationKeys(volume)
+                let mediaRegistryID = ImportVolumes.mediaRegistryID(volume)
+                let physicalID = ImportVolumes.physicalID(volume)
+                guard manualOperations.isDisjoint(with: keys) else { throw ImportFailure("The import destination is being ejected. Reconnect it before making Quick Share copies.") }
                 let tools = try EasyShareTools.installed()
-                let stabilized: [URL] = camera == .djiO4Pro ? batch.originals.map(\.url).compactMap { master in
-                    let output = master.deletingLastPathComponent().appendingPathComponent(master.deletingPathExtension().lastPathComponent + "_stabilized.mp4")
-                    return FileManager.default.fileExists(atPath: output.path) ? output : nil
-                } : []
                 let token = ImportCancellation()
                 busy = true; hasError = false; activeName = batch.deviceName; cancellation = token
-                destinationRoot = volume; sourceRoot = nil; protectedPhysicalIDs = [key]
-                lastFolder = batch.folder
+                destinationRoot = volume; sourceRoot = nil; protectedPhysicalIDs = keys
                 message = "Creating Quick Share copies from saved originals."
                 progress = ImportProgress(phase: "Creating sharing copies")
                 let logURL = support.appendingPathComponent("imports.log")
                 queue.async {
                     let validate: () throws -> Void = {
                         guard try ImportVolumes.identity(destination) == batch.destinationVolumeID,
-                              try ImportVolumes.identity(batch.folder) == batch.destinationVolumeID,
+                              try ImportVolumes.identity(location.folder) == batch.destinationVolumeID,
                               try ImportVolumes.root(destination).standardizedFileURL == volume.standardizedFileURL,
-                              ImportVolumes.physicalID(volume) == physical else {
+                              ImportVolumes.mediaRegistryID(volume) == mediaRegistryID,
+                              ImportVolumes.physicalID(volume) == physicalID else {
                             throw ImportFailure("The import destination disconnected or changed. Quick Share stopped.")
                         }
                     }
@@ -507,11 +713,11 @@ import UserNotifications
                         try handle.synchronize()
                     }
                     do {
-                        try audit("User requested Quick Share | \(batch.deviceName) | \(preset.rawValue) | \(color.rawValue)")
+                        try audit("User requested Quick Share | \(batch.deviceName) | \(preset.rawValue) | \(selections.map { "\($0.count) selected clips" } ?? color.rawValue)")
                         let engine = EasyShareEngine(tools: tools, preset: preset, color: color,
-                            camera: camera, cancellation: token,
-                            validate: validate, report: { value in DispatchQueue.main.async { self.progress = value } }, audit: audit)
-                        let result = try engine.run(originals: batch.originals, folder: batch.folder, stabilized: stabilized)
+                            camera: camera, cancellation: token, validate: validate,
+                            report: { value in DispatchQueue.main.async { self.progress = value } }, audit: audit)
+                        let result = try engine.run(originals: location.originals, folder: location.folder, selections: selections)
                         let total = result.created + result.reused
                         let note = total > 0 ? "\(batch.deviceName): \(total) \(preset.rawValue) Quick Share copies ready in Sharing Copies. Imported originals are unchanged."
                             : "\(batch.deviceName): no supported \(camera.rawValue) master videos in this completed import."
@@ -540,24 +746,31 @@ import UserNotifications
     private func ejectCameraStorage(_ entry: ImportCompletion, plan: USBStorageUnmountPlan,
                                     expectedConnections: [URL: UUID]) {
         let urls = plan.members.map(\.url)
-        let keys = Set(plan.members.map(\.diskID))
         guard completions.matches(entry.id, volumeID: try? ImportVolumes.identity(entry.source),
                   physicalID: ImportVolumes.physicalID(entry.source),
                   connection: connections[entry.source] ?? UUID(), root: try? ImportVolumes.root(entry.source)),
-              !busy, manualOperations.isDisjoint(with: keys) else {
+              !busy else {
             recordOperationFailure(ImportFailure("The camera is busy or the import choice expired. Try again after it finishes."))
             return
         }
         let validate: ([URL]) throws -> Void = { remaining in
             try plan.validate(remaining: remaining)
-            guard remaining.allSatisfy({ self.connections[$0] == expectedConnections[$0] }) else {
+            guard remaining.allSatisfy({
+                expectedConnections[$0.standardizedFileURL] == self.ejectConnectionID(for: $0)
+            }) else {
                 throw ImportFailure("A camera source reconnected. Ejection stopped; check all sources before unplugging.")
             }
         }
         do { try validate(urls) }
         catch { recordOperationFailure(error); return }
+        guard pendingEjectImports(in: urls, excluding: entry.source).isEmpty else {
+            showEjectPrompt(entry); return
+        }
+        guard let keys = reserveManualEject(urls) else {
+            recordOperationFailure(ImportFailure("Camera storage is already being ejected."))
+            return
+        }
         for url in urls { clearCompletions(for: url) }
-        manualOperations.formUnion(keys)
         busy = true; activeName = entry.deviceName; sourceRoot = entry.source
         protectedPhysicalIDs = keys; progress.phase = "Ejecting"
         logEjectEvent("User confirmed unmount of all camera storage | \(urls.map(\.lastPathComponent).joined(separator: ", "))")
@@ -566,7 +779,8 @@ import UserNotifications
             let result = error.map { "Camera eject stopped: \($0.localizedDescription) Some sources may already be unmounted. Check all camera storage before unplugging." }
                 ?? "\(entry.deviceName): all camera storage unmounted. Safe to unplug."
             self.logEjectEvent(result)
-            self.finish(error: error, message: result, notificationTitle: "Easy Eject")
+            self.finish(error: error, message: result, notificationTitle: "Easy Eject",
+                        ejectedVolumes: Set(plan.members.map(\.volumeID)))
         }
     }
 
@@ -626,37 +840,60 @@ import UserNotifications
             NotificationCenter.default.post(name: ImportCompletionNotification.showImports, object: nil)
             return
         }
-        if !ImportVolumes.otherStorageSources(entry.source).isEmpty {
-            showEjectPrompt(entry)
-            return
+        do {
+            let disk = try DiskEjectSnapshot(source: EjectVolumeSnapshot(entry.source))
+            if disk.members.count > 1 || !ImportVolumes.otherStorageSources(entry.source).isEmpty {
+                showEjectPrompt(entry)
+            } else {
+                performCompletedEject(entry, disk: disk)
+            }
+        } catch { recordOperationFailure(error, target: try? EjectVolumeSnapshot(entry.source)) }
+    }
+
+    private func performCompletedEject(_ entry: ImportCompletion, disk: DiskEjectSnapshot) {
+        let urls = disk.members.map(\.url)
+        guard completions.matches(entry.id, volumeID: try? ImportVolumes.identity(entry.source),
+                physicalID: ImportVolumes.physicalID(entry.source), connection: connections[entry.source] ?? UUID(),
+                root: try? ImportVolumes.root(entry.source)) else { return }
+        if !pendingEjectImports(in: urls, excluding: entry.source).isEmpty || !ImportVolumes.otherStorageSources(entry.source).isEmpty {
+            showEjectPrompt(entry); return
         }
-        guard !busy, reserveManualEject(entry.source) else {
+        guard !busy, let keys = reserveManualEject(urls) else {
             LogManager.shared.log("Eject postponed: a disk is busy importing or ejecting. Use Eject Now after it finishes.")
             NotificationCenter.default.post(name: ImportCompletionNotification.showImports, object: nil)
             return
         }
-        let operationKey = entry.physicalID!
         // Consume the action once, before unmounting. Repeat clicks cannot request another eject.
-        completions.remove(id); updatePendingEjects(); removeNotifications([id])
+        for url in urls { clearCompletions(for: url) }
         busy = true; activeName = entry.deviceName; sourceRoot = entry.source
-        protectedPhysicalIDs = [operationKey]; progress.phase = "Ejecting"
+        protectedPhysicalIDs = keys; progress.phase = "Ejecting"
         logEjectEvent("User requested post-import eject | \(entry.deviceName) | \(entry.source.path)")
         FileManager.default.unmountVolume(at: entry.source, options: [.allPartitionsAndEjectDisk, .withoutUI]) { error in
             DispatchQueue.main.async {
-                self.logEjectEvent(error.map { "Post-import eject failed | \(entry.deviceName) | \($0.localizedDescription)" }
+                let failure: Error?
+                do {
+                    if let error { throw error }
+                    try disk.confirmUnmounted()
+                    failure = nil
+                } catch { failure = error }
+                self.logEjectEvent(failure.map { "Post-import eject failed | \(entry.deviceName) | \($0.localizedDescription)" }
                     ?? "Post-import eject succeeded | \(entry.deviceName)")
-                if error == nil { self.completedEjectID = entry.volumeID }
-                self.manualOperations.remove(operationKey)
-                self.finish(error: error, message: error.map { "Could not eject \(entry.deviceName): \($0.localizedDescription)" }
-                    ?? "\(entry.deviceName): safe to unplug.", notificationTitle: "Easy Eject")
+                self.manualOperations.subtract(keys)
+                self.finish(error: failure, message: failure.map { "Could not eject \(entry.deviceName): \($0.localizedDescription)" }
+                    ?? "\(entry.deviceName): safe to unplug.", notificationTitle: "Easy Eject",
+                    ejectedVolumes: Set(disk.members.compactMap(\.volumeID)))
+                if failure != nil { self.ejectIssueTarget = disk.source }
             }
         }
     }
 
     private func finish(error: Error?, message: String, notify: Bool = true, refreshDevices: Bool = true,
-                        notificationTitle: String? = nil) {
-        busy = false; cancellation = nil; sourceRoot = nil; destinationRoot = nil; protectedPhysicalIDs.removeAll()
-        hasError = error != nil; self.message = message; progress.phase = error == nil ? "Complete" : "Needs attention"
+                        notificationTitle: String? = nil, ejectedVolumes: Set<String> = []) {
+        busy = false; cancellation = nil; sourceRoot = nil; destinationRoot = nil; secondaryDestinationRoot = nil; protectedPhysicalIDs.removeAll()
+        ejectedVolumeIDs = error == nil ? ejectedVolumes : []
+        hasError = error != nil
+        self.message = message
+        progress.phase = error != nil ? "Needs attention" : (ejectedVolumes.isEmpty ? "Complete" : "Ejected")
         LogManager.shared.log(message)
         if notify && UserDefaults.standard.bool(forKey: "showEjectNotifications") {
             let content = UNMutableNotificationContent(); content.title = notificationTitle ?? (error == nil ? "Easy Eject import complete" : "Easy Eject import needs attention")

@@ -10,6 +10,11 @@ import Sparkle
     var isEjecting = false
 }
 
+@MainActor final class AirDropInboxModel {
+    static let shared = AirDropInboxModel()
+    var isProcessing = false
+}
+
 @main struct UpdateSafetyTests {
     @MainActor static func main() throws {
         _ = NSApplication.shared
@@ -18,16 +23,19 @@ import Sparkle
         let updater = controller.updater
         let item = SUAppcastItem(dictionary: ["title": "Fixture", "enclosure": ["url": "https://example.invalid/update.zip", "sparkle:version": "2"]])!
         try delegate.updater(updater, mayPerform: .updates)
-        for importing in [true, false] {
-            DroneImportManager.shared.busy = importing
-            DriveManager.shared.isEjecting = !importing
+        for activity in 0..<3 {
+            DroneImportManager.shared.busy = activity == 0
+            DriveManager.shared.isEjecting = activity == 1
+            AirDropInboxModel.shared.isProcessing = activity == 2
             do { try delegate.updater(updater, mayPerform: .updatesInBackground); fatalError("Busy update check allowed") }
             catch { precondition((error as NSError).domain == "EasyEject.Update") }
             var resumed = 0
             precondition(delegate.updater(updater, shouldPostponeRelaunchForUpdate: item, untilInvokingBlock: { resumed += 1 }))
             RunLoop.current.run(until: Date().addingTimeInterval(1.1))
             precondition(resumed == 0 && delegate.waitingForIdle)
-            DroneImportManager.shared.busy = false; DriveManager.shared.isEjecting = false
+            DroneImportManager.shared.busy = false
+            DriveManager.shared.isEjecting = false
+            AirDropInboxModel.shared.isProcessing = false
             RunLoop.current.run(until: Date().addingTimeInterval(1.1))
             precondition(resumed == 1 && !delegate.waitingForIdle)
             RunLoop.current.run(until: Date().addingTimeInterval(1.1))
@@ -39,6 +47,6 @@ import Sparkle
         precondition(delegate.updater(updater, shouldPostponeRelaunchForUpdate: item, untilInvokingBlock: {}))
         window.endSheet(sheet)
         RunLoop.current.run(until: Date().addingTimeInterval(0.4))
-        print("PASS: manual/background idle gate, active import/eject relaunch protection, single deferred resume, unsaved sheet guard")
+        print("PASS: manual/background idle gate, active import/eject/AirDrop relaunch protection, single deferred resume, unsaved sheet guard")
     }
 }

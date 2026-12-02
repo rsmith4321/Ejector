@@ -76,6 +76,27 @@ nonisolated struct EasyShareTools {
     }
 }
 
+nonisolated struct QuickShareClip: Identifiable, Sendable {
+    enum Readiness: String, Sendable {
+        case ready = "Ready"
+        case stabilize = "Stabilize in Gyroflow"
+        case unsupported = "Unsupported camera video"
+        case invalidStabilization = "Gyroflow export does not match"
+        case missing = "Original unavailable"
+    }
+
+    let original: MediaImportEngine.VerifiedMedia
+    let readiness: Readiness
+    let input: URL?
+    var hasAppliedLUT = false
+    var id: URL { original.url }
+}
+
+nonisolated struct QuickShareInspection: Sendable {
+    let clips: [QuickShareClip]
+    let lutReady: Bool
+}
+
 /// Reads only the exact originals verified by this import, never scans a destination for candidates.
 nonisolated struct EasyShareEngine {
     let tools: EasyShareTools
@@ -155,62 +176,117 @@ nonisolated struct EasyShareEngine {
         return tail.range(of: Data("Insta360 Luna Ultra".utf8)) != nil || tail.range(of: Data("Insta360 Luna Pro".utf8)) != nil
     }
 
+    static func hasDJIO4MasterName(_ url: URL) -> Bool {
+        url.pathExtension.lowercased() == "mp4"
+            && url.deletingPathExtension().lastPathComponent.range(of: #"^DJI_\d{14}_\d{4}_D$"#, options: .regularExpression) != nil
+    }
+
     func isDJIO4ProMaster(_ url: URL) throws -> Bool {
-        guard url.pathExtension.lowercased() == "mp4",
-              url.deletingPathExtension().lastPathComponent.range(of: #"^DJI_\d{14}_\d{4}_D$"#, options: .regularExpression) != nil else { return false }
+        guard Self.hasDJIO4MasterName(url) else { return false }
         return try probe(url).format.tags?["encoder"] == "DJI O4P"
     }
 
+    static func stabilizedSibling(_ master: URL) -> URL {
+        master.deletingLastPathComponent().appendingPathComponent(master.deletingPathExtension().lastPathComponent + "_stabilized.mp4")
+    }
+
+    func availableClips(originals: [MediaImportEngine.VerifiedMedia], folder: URL) throws -> [QuickShareClip] {
+        let sharing = folder.appendingPathComponent("Sharing Copies", isDirectory: true)
+        return try originals.filter { $0.url.pathExtension.lowercased() == "mp4" }.map { original in
+            try check()
+            let url = original.url
+            guard MediaImportEngine.isWithin(url, folder), !MediaImportEngine.isWithin(url, sharing),
+                  (try? MediaImportEngine.checkPath(url)) != nil, (try? MediaImportEngine.stamp(url)) != nil else {
+                return QuickShareClip(original: original, readiness: .missing, input: nil)
+            }
+            if camera == .luna {
+                let supported = (try? Self.isLunaMaster(url)) == true
+                return QuickShareClip(original: original, readiness: supported ? .ready : .unsupported, input: supported ? url : nil)
+            }
+            guard Self.hasDJIO4MasterName(url) else {
+                return QuickShareClip(original: original, readiness: .unsupported, input: nil)
+            }
+            let master: Probe
+            do {
+                master = try probe(url)
+                guard master.format.tags?["encoder"] == "DJI O4P" else {
+                    return QuickShareClip(original: original, readiness: .unsupported, input: nil)
+                }
+            } catch {
+                try check()
+                return QuickShareClip(original: original, readiness: .unsupported, input: nil)
+            }
+            let sibling = Self.stabilizedSibling(url)
+            guard (try? MediaImportEngine.checkPath(sibling)) != nil, (try? MediaImportEngine.stamp(sibling)) != nil else {
+                return QuickShareClip(original: original, readiness: .stabilize, input: nil)
+            }
+            do {
+                let stabilized = try probe(sibling)
+                guard stabilized.video != nil, master.seconds > 0, stabilized.seconds > 0,
+                      abs(master.seconds - stabilized.seconds) < 0.5 else {
+                    return QuickShareClip(original: original, readiness: .invalidStabilization, input: nil)
+                }
+                return QuickShareClip(original: original, readiness: .ready, input: sibling, hasAppliedLUT: Self.gyroflowAppliedLUT(stabilized))
+            } catch {
+                try check()
+                return QuickShareClip(original: original, readiness: .invalidStabilization, input: nil)
+            }
+        }
+    }
+
     func run(originals: [MediaImportEngine.VerifiedMedia], folder: URL,
-             stabilized: [URL] = []) throws -> Result {
+             stabilized: [URL]? = nil, selections: [URL: EasyShareColor]? = nil) throws -> Result {
         try check()
         let sharing = folder.appendingPathComponent("Sharing Copies", isDirectory: true)
         var result = Result(folder: sharing)
-        guard color == .standard || color == camera.logColor else {
+        guard color == .standard || color == camera.logColor,
+              selections?.values.allSatisfy({ $0 == .standard || $0 == camera.logColor }) != false else {
             throw ImportFailure("The selected LUT does not match this device’s camera.")
         }
-        let candidates: [MediaImportEngine.VerifiedMedia]
-        if camera == .luna {
-            candidates = try originals.filter { try Self.isLunaMaster($0.url) }
-        } else {
-            let masters = try originals.filter { try isDJIO4ProMaster($0.url) }
-            candidates = try stabilized.map { export in
-                guard export.pathExtension.lowercased() == "mp4",
-                      export.deletingPathExtension().lastPathComponent.hasSuffix("_stabilized"),
-                      masters.contains(where: { export.deletingPathExtension().lastPathComponent ==
-                          $0.url.deletingPathExtension().lastPathComponent + "_stabilized" }),
-                      MediaImportEngine.isWithin(export, folder),
-                      !MediaImportEngine.isWithin(export, sharing) else {
-                    throw ImportFailure("Choose a Gyroflow export matching a verified DJI O4 Pro original in this import.")
-                }
-                try MediaImportEngine.checkPath(export)
-                return .init(url: export, sha256: try MediaImportEngine.hash(export, cancellation: cancellation, progress: { _ in }))
+
+        let discovered = try availableClips(originals: originals, folder: folder)
+        var ready = discovered.filter { $0.readiness == .ready }
+        if let stabilized, camera == .djiO4Pro {
+            let remaining = Set(stabilized.map(\.standardizedFileURL))
+            let known = Set(ready.compactMap { $0.input?.standardizedFileURL })
+            guard remaining.isSubset(of: known) else {
+                throw ImportFailure("Choose a Gyroflow export matching a verified DJI O4 Pro original in this import.")
             }
-            guard !candidates.isEmpty else { throw ImportFailure("Stabilize the O4 Pro originals in Gyroflow, then choose their _stabilized.mp4 exports.") }
+            ready = ready.filter { $0.input.map { remaining.contains($0.standardizedFileURL) } ?? false }
         }
-        result.skipped = originals.filter { $0.url.pathExtension.lowercased() == "mp4" }.count - candidates.count
-        guard !candidates.isEmpty else { return result }
+        if let selections {
+            let selected = Set(selections.keys)
+            guard selected.isSubset(of: Set(ready.map(\.id))) else {
+                throw ImportFailure("A selected clip is unavailable. Check the originals and Gyroflow exports, then select clips again.")
+            }
+            ready = ready.filter { selected.contains($0.id) }
+        }
+        if ready.isEmpty && camera == .djiO4Pro {
+            throw ImportFailure("Stabilize the O4 Pro originals in Gyroflow, then save their _stabilized.mp4 exports beside the originals.")
+        }
+        result.skipped = discovered.count - ready.count
+        guard !ready.isEmpty else { return result }
         var cachedLUTData: Data?
         try MediaImportEngine.checkPath(sharing)
         try FileManager.default.createDirectory(at: sharing, withIntermediateDirectories: true)
-        for (index, original) in candidates.enumerated() {
+        for (index, clip) in ready.enumerated() {
             try check()
-            try MediaImportEngine.checkPath(original.url)
-            guard MediaImportEngine.isWithin(original.url, folder), !MediaImportEngine.isWithin(original.url, sharing) else {
+            guard let inputURL = clip.input else { continue }
+            try MediaImportEngine.checkPath(clip.original.url)
+            try MediaImportEngine.checkPath(inputURL)
+            guard MediaImportEngine.isWithin(inputURL, folder), !MediaImportEngine.isWithin(inputURL, sharing) else {
                 throw ImportFailure("Easy Share received a file outside this import’s original copies.")
             }
-            let before = try MediaImportEngine.stamp(original.url)
-            guard try MediaImportEngine.hash(original.url, cancellation: cancellation, progress: { _ in }) == original.sha256 else {
+            let master = clip.original
+            let before = try MediaImportEngine.stamp(inputURL)
+            guard try MediaImportEngine.hash(master.url, cancellation: cancellation) == master.sha256 else {
                 throw ImportFailure("A saved original changed before Easy Share. Import it again.")
             }
-            let input = try probe(original.url)
-            if camera == .djiO4Pro {
-                let masterName = original.url.deletingPathExtension().lastPathComponent.replacingOccurrences(of: "_stabilized", with: "") + ".MP4"
-                guard let master = originals.first(where: { $0.url.lastPathComponent.caseInsensitiveCompare(masterName) == .orderedSame }),
-                      try MediaImportEngine.hash(master.url, cancellation: cancellation, progress: { _ in }) == master.sha256,
-                      abs(try probe(master.url).seconds - input.seconds) < 0.5 else {
-                    throw ImportFailure("The Gyroflow export or its O4 Pro original changed or does not match.")
-                }
+            let original = try camera == .luna ? master
+                : MediaImportEngine.VerifiedMedia(url: inputURL, sha256: MediaImportEngine.hash(inputURL, cancellation: cancellation))
+            let input = try probe(inputURL)
+            if camera == .djiO4Pro, abs(try probe(master.url).seconds - input.seconds) >= 0.5 {
+                throw ImportFailure("The Gyroflow export or its O4 Pro original changed or does not match.")
             }
             guard let video = input.video, let width = video.width, let height = video.height,
                   width > 0, height > 0, input.seconds.isFinite, input.seconds > 0 else {
@@ -222,7 +298,7 @@ nonisolated struct EasyShareEngine {
                 throw ImportFailure("Quick Share supports D-Log M, I-Log, and standard SDR clips. This clip is HDR.")
             }
             let alreadyApplied = camera == .djiO4Pro && Self.gyroflowAppliedLUT(input)
-            let effectiveColor: EasyShareColor = alreadyApplied ? .standard : color
+            let effectiveColor: EasyShareColor = alreadyApplied ? .standard : (selections?[clip.id] ?? color)
             if alreadyApplied {
                 try audit("Quick Share keeps the LUT already applied by Gyroflow | \(original.url.path)")
             }
@@ -270,15 +346,15 @@ nonisolated struct EasyShareEngine {
                         "-color_primaries", "bt709", "-color_trc", "bt709", "-metadata:s:v:0", "rotate=0",
                         "-c:a", "aac", "-b:a", "160k", "-ac", "2", "-movflags", "+faststart", "-n", temporary.path]
             report(ImportProgress(phase: "Creating sharing copies", file: original.url.lastPathComponent, completed: index,
-                                  total: candidates.count, fraction: Double(index) / Double(candidates.count)))
+                                  total: ready.count, fraction: Double(index) / Double(ready.count)))
             _ = try run(tools.ffmpeg, args, directory: work, timeout: max(180, input.seconds * 20 + 60)) { line in
                 if line.hasPrefix("out_time_us="), let micros = Double(line.dropFirst(12)) {
                     report(ImportProgress(phase: "Creating sharing copies", file: original.url.lastPathComponent, completed: index,
-                                          total: candidates.count, fraction: (Double(index) + min(1, max(0, micros / 1_000_000 / input.seconds))) / Double(candidates.count)))
+                                          total: ready.count, fraction: (Double(index) + min(1, max(0, micros / 1_000_000 / input.seconds))) / Double(ready.count)))
                 }
             }
             try check()
-            report(ImportProgress(phase: "Checking sharing copy", file: original.url.lastPathComponent, completed: index, total: candidates.count))
+            report(ImportProgress(phase: "Checking sharing copy", file: original.url.lastPathComponent, completed: index, total: ready.count))
             let exported = try probe(temporary)
             guard exported.video?.codec_name == "h264", exported.video?.width == outputWidth, exported.video?.height == outputHeight,
                   abs(exported.seconds - input.seconds) < 0.25,
@@ -294,7 +370,7 @@ nonisolated struct EasyShareEngine {
             _ = try run(tools.ffmpeg, ["-nostdin", "-v", "error", "-xerror", "-i", temporary.path, "-map", "0:v:0", "-map", "0:a:0?", "-f", "null", "-"],
                         timeout: max(180, input.seconds * 10 + 60))
             guard try MediaImportEngine.stamp(original.url) == before,
-                  try MediaImportEngine.hash(original.url, cancellation: cancellation, progress: { _ in }) == original.sha256 else {
+                  try MediaImportEngine.hash(original.url, cancellation: cancellation) == original.sha256 else {
                 throw ImportFailure("The saved original changed while creating its sharing copy.")
             }
             let outputSHA = try MediaImportEngine.hash(temporary, cancellation: cancellation, progress: { _ in })

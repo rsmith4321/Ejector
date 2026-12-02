@@ -6,6 +6,7 @@ struct DroneImportView: View {
     @State private var selectedSource = ""
     @State private var setupError: String?
     @State private var showingDefaults = false
+    @State private var showingReceipts = false
     @StoredImportDefaults private var defaults
 
     var body: some View {
@@ -57,6 +58,28 @@ struct DroneImportView: View {
                         }
                     }.frame(maxWidth: .infinity, alignment: .leading).padding(6)
                 }
+                if !importer.receipts.isEmpty {
+                    DisclosureGroup("Recent import receipts", isExpanded: $showingReceipts) {
+                        ForEach(importer.receipts) { receipt in
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text(receipt.device).font(.headline)
+                                    Spacer()
+                                    Text(receipt.status)
+                                    Button("Show in Finder") {
+                                        do { try receipt.reveal() }
+                                        catch { setupError = error.localizedDescription }
+                                    }
+                                }
+                                Text(receipt.date, format: .dateTime.month().day().hour().minute()).font(.caption)
+                                Text("\(receipt.copied) new · \(receipt.reused) verified existing · \(receipt.removed) removed · \(receipt.retained) selected originals kept · \(receipt.skipped ?? 0) skipped")
+                                Text(receipt.destinationPath).textSelection(.enabled)
+                                if let backup = receipt.backupPath { Text("Backup: \(backup)").textSelection(.enabled) }
+                                if !receipt.detail.isEmpty { Text(receipt.detail).textSelection(.enabled) }
+                            }.font(.caption).frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 4)
+                        }
+                    }
+                }
                 #if !APP_STORE
                 QuickShareCompletedImports(importer: importer)
                 #endif
@@ -76,9 +99,12 @@ struct DroneImportView: View {
                                         Text((profile.followsImportDefaults ? "Uses defaults · " : "Custom · ") + (profile.enabled ? "Automatic" : "Manual")).font(.caption).foregroundStyle(.secondary)
                                     }
                                     Text("\(profile.mediaPath) → \(profile.destinationLabel)/YYYY-MM-DD").font(.caption).lineLimit(2)
+                                    if let backup = profile.backupFolder {
+                                        Text("Verified backup → \(backup.path)").font(.caption).lineLimit(2)
+                                    }
                                     Text((profile.videosOnly == true ? "Videos only · " : "All media · ") + (profile.deleteOriginals ? "Delete imported originals after verification" : "Keep originals on device")).font(.caption)
                                     HStack {
-                                        Button("Import now") { importer.importNow(storedProfile) }
+                                        Button("Review import…") { importer.importNow(storedProfile) }
                                         Button("Edit") { editing = storedProfile }
                                         Spacer()
                                         Button("Remove profile") { confirmRemoval(profile) }
@@ -124,7 +150,7 @@ struct DroneImportView: View {
             ImportDefaultsSheet()
         }
         .sheet(item: $editing) { profile in
-            DroneProfileEditor(profile: profile) { importer.save($0); editing = nil }
+            DroneProfileEditor(profile: profile, busy: importer.busy) { try importer.saveProfile($0); editing = nil }
         }
         .alert("Import setup", isPresented: Binding(get: { setupError != nil }, set: { if !$0 { setupError = nil } })) {
             Button("OK") { setupError = nil }
@@ -166,7 +192,10 @@ struct DroneImportView: View {
                             do {
                                 try MediaImportEngine.checkPath(target)
                                 let destinationID = try ImportVolumes.identity(target)
-                                guard destinationID != id else { throw ImportFailure("Choose a destination on a different disk.") }
+                                guard try ImportVolumes.identity(folder) == id, try ImportVolumes.identity(source) == id else {
+                                    throw ImportFailure("The selected card changed during setup. Choose the device again.")
+                                }
+                                try ImportVolumes.requireIndependentDevices(source: source, destination: target)
                                 let bookmark = try target.bookmarkData(options: [.withSecurityScope], includingResourceValuesForKeys: nil, relativeTo: nil)
                                 editing = ImportDefaults().newProfile(id: id, name: source.lastPathComponent,
                                     mediaPath: String(folder.path.dropFirst(source.path.count + 1)), destinationBookmark: bookmark,
@@ -184,7 +213,8 @@ struct DroneImportView: View {
 
 struct DroneProfileEditor: View {
     @State var profile: DroneProfile
-    let save: (DroneProfile) -> Void
+    var busy = false
+    let save: (DroneProfile) throws -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var error: String?
     @State private var showingPermanentDeletionConfirmation = false
@@ -200,7 +230,16 @@ struct DroneProfileEditor: View {
                         .font(.callout).foregroundStyle(.secondary)
                     Text("Media folder: \(profile.mediaPath.isEmpty ? "Whole device" : profile.mediaPath)").font(.callout)
                     Text("Save copies to: \(profile.destinationLabel)/YYYY-MM-DD").font(.caption).textSelection(.enabled)
-                    Button("Change destination…", action: chooseDestination)
+                    Button("Change destination…") { chooseDestination(backup: false) }
+                    if let backup = profile.backupFolder {
+                        Text("Verified backup: \(backup.path)").font(.callout).textSelection(.enabled)
+                        HStack {
+                            Button("Change backup folder…") { chooseDestination(backup: true) }
+                            Button("Remove backup requirement") { profile.backupFolder = nil }
+                        }
+                    } else {
+                        Button("Require a second verified copy…") { chooseDestination(backup: true) }
+                    }
                     Button("Change media folder…", action: chooseSource)
                     Divider()
                     GroupBox {
@@ -286,19 +325,23 @@ struct DroneProfileEditor: View {
                             .font(.caption).foregroundStyle(.secondary)
                         #endif
                     }.disabled(profile.followsImportDefaults)
-                    if let error { Text(error).foregroundStyle(.orange) }
+
                 }.padding(24)
             }
             Divider()
             VStack(alignment: .leading, spacing: 10) {
-                Text("Saving applies to the next connection. Use Import now to start with the connected device.")
+                if let error { Text(error).foregroundStyle(.primary).textSelection(.enabled) }
+                if busy { Text("An operation is running. Your changes can be saved when it finishes.").font(.caption) }
+                Text("Saving applies to the next connection. Choose Review import to start with the connected device.")
                     .font(.caption).foregroundStyle(.secondary)
                 HStack {
                     Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                     Spacer()
-                    Button("Save profile") { save(profile) }.buttonStyle(.borderedProminent)
+                    Button("Save profile") {
+                        do { try save(profile) } catch { self.error = error.localizedDescription }
+                    }.buttonStyle(.borderedProminent)
                         .keyboardShortcut(.defaultAction)
-                        .disabled(profile.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(busy || profile.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }.padding(.horizontal, 24).padding(.vertical, 16)
         }.frame(width: 520, height: 700)
@@ -353,21 +396,36 @@ struct DroneProfileEditor: View {
             } catch { self.error = error.localizedDescription }
         }
     }
-    private func chooseDestination() {
+    private func chooseDestination(backup: Bool) {
         NSApp.activate()
         guard let parent = NSApp.windows.first(where: { $0.identifier?.rawValue == "importsWindow" }) else { return }
         let window = parent.attachedSheet ?? parent
         let panel = ImportFolderPanels.destination(
-            message: "Choose where to save copies.\nUse your Mac or another drive.\nCopies go into dated subfolders.",
-            currentFolder: URL(fileURLWithPath: profile.destinationLabel))
+            message: backup ? "Choose a backup folder on another physical disk.\nBoth copies must verify before originals can be removed." : "Choose where to save copies.\nUse your Mac or another drive.\nCopies go into dated subfolders.",
+            currentFolder: URL(fileURLWithPath: backup ? profile.backupFolder?.path ?? profile.destinationLabel : profile.destinationLabel))
         panel.beginSheetModal(for: window) { response in
             guard response == .OK, let url = panel.url else { return }
             do {
                 try MediaImportEngine.checkPath(url)
                 let id = try ImportVolumes.identity(url)
                 guard id != profile.id else { throw ImportFailure("Choose a different disk.") }
-                profile.destinationBookmark = try url.bookmarkData(options: [.withSecurityScope], includingResourceValuesForKeys: nil, relativeTo: nil)
-                profile.destinationVolumeID = id; profile.destinationLabel = url.path; error = nil
+                if let source = ImportVolumes.mounted().first(where: { (try? ImportVolumes.identity($0)) == profile.id }) {
+                    try ImportVolumes.requireIndependentDevices(source: source, destination: url)
+                }
+                if let otherBookmark = backup ? profile.destinationBookmark : profile.backupFolder?.bookmark {
+                    let other = try ScopedFolder(otherBookmark)
+                    defer { other.close() }
+                    try ImportVolumes.requireIndependentDevices(source: other.url, destination: url)
+                }
+                let bookmark = try url.bookmarkData(options: [.withSecurityScope], includingResourceValuesForKeys: nil, relativeTo: nil)
+                if backup {
+                    profile.backupFolder = .init(bookmark: bookmark, volumeID: id, path: url.path)
+                } else {
+                    profile.destinationBookmark = bookmark
+                    profile.destinationVolumeID = id
+                    profile.destinationLabel = url.path
+                }
+                error = nil
             } catch { self.error = error.localizedDescription }
         }
     }

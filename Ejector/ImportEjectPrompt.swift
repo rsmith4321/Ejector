@@ -2,7 +2,8 @@ import AppKit
 
 /// A successful scan offers a choice; only the second button authorizes ejection.
 @MainActor enum ImportEjectPrompt {
-    static func make(hasMedia: Bool, deviceName: String, sourceName: String? = nil, storageSources: [String] = [], quickShare: Bool = false, gyroflowFirst: Bool = false) -> NSAlert {
+    static func make(hasMedia: Bool, deviceName: String, sourceName: String? = nil, storageSources: [String] = [],
+                     pendingImports: [String] = [], quickShare: Bool = false, gyroflowFirst: Bool = false) -> NSAlert {
         let alert = NSAlert()
         alert.messageText = hasMedia ? "Import complete. Eject now?" : "No media found. Eject now?"
         alert.informativeText = (hasMedia
@@ -15,8 +16,13 @@ import AppKit
             let result = hasMedia ? "Import from \(source) is complete." : "No matching media on \(source)."
             alert.informativeText = "\(result)\n\nEjects \(ListFormatter.localizedString(byJoining: storageSources)) together. Other storage may still have files to import."
         }
+        if !pendingImports.isEmpty {
+            alert.messageText = "More imports are waiting"
+            alert.informativeText = "Import from \(sourceName ?? deviceName) finished. Easy Eject is ready to import from \(ListFormatter.localizedString(byJoining: pendingImports)). Finish the remaining imports before ejecting this device."
+        }
         alert.addButton(withTitle: "Keep Connected").keyEquivalent = "\r"
-        alert.addButton(withTitle: storageSources.isEmpty ? "Eject Now" : "Eject Camera").keyEquivalent = ""
+        let action = pendingImports.isEmpty ? (storageSources.isEmpty ? "Eject Now" : "Eject Camera") : "Finish Remaining Imports"
+        alert.addButton(withTitle: action).keyEquivalent = ""
         if quickShare {
             alert.informativeText += gyroflowFirst
                 ? "\n\nOpen the imported folder to batch the originals in Gyroflow. Export stabilized videos beside them, then use Quick Share for smaller sharing copies. Apply the LUT in Gyroflow or Quick Share."

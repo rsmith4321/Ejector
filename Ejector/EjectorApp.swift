@@ -44,12 +44,21 @@ class LogManager: ObservableObject {
 
 // MARK: - 2. Drive Manager (The Brains)
 class DriveManager: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
+    struct Issue: Identifiable {
+        let id = UUID()
+        let message: String
+        let target: EjectVolumeSnapshot?
+    }
+
     static let shared = DriveManager()
     @Published var drives: [Drive] = []
     @Published private(set) var ejectOperations = 0
     @Published private(set) var bulkEjecting = false
     var isEjecting: Bool { ejectOperations > 0 || bulkEjecting }
+    @Published private(set) var ejectStatus: String?
+    @Published private(set) var ejectIssue: Issue?
     private var cancellables = Set<AnyCancellable>()
+    private let ejectConnections = EjectConnectionTokens()
 
     private struct CachedClassification {
         let hasCameraStructure: Bool
@@ -67,6 +76,21 @@ class DriveManager: NSObject, ObservableObject, UNUserNotificationCenterDelegate
         UserDefaults.standard.register(defaults: ["showEjectNotifications": true])
 
         let center = NSWorkspace.shared.notificationCenter
+        center.publisher(for: NSWorkspace.didMountNotification)
+            .merge(with: center.publisher(for: NSWorkspace.didUnmountNotification))
+            .merge(with: center.publisher(for: NSWorkspace.didRenameVolumeNotification))
+            .sink { [weak self] event in
+                guard let self, let url = event.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL else { return }
+                let target = url.standardizedFileURL
+                self.ejectConnections.invalidate(target)
+                if let oldURL = event.userInfo?[NSWorkspace.oldVolumeURLUserInfoKey] as? URL {
+                    self.ejectConnections.invalidate(oldURL)
+                }
+                if event.name == NSWorkspace.didUnmountNotification {
+                    if self.ejectIssue?.target?.url == target { self.ejectIssue = nil }
+                    DroneImportManager.shared.dismissDisconnectedEjectIssue(for: target)
+                }
+            }.store(in: &cancellables)
         center.publisher(for: NSWorkspace.didMountNotification)
             .merge(with: center.publisher(for: NSWorkspace.didUnmountNotification))
             .merge(with: center.publisher(for: NSWorkspace.didRenameVolumeNotification))
@@ -287,7 +311,8 @@ class DriveManager: NSObject, ObservableObject, UNUserNotificationCenterDelegate
                 LogManager.shared.log("-------------------------------------------------")
             }
 
-            foundDrives.append(Drive(name: name, url: url, isCameraCard: isCameraCard, isEmulatorCard: isEmulatorCard, cardType: finalCardType, isEjectable: isEjectable, isRemovable: isRemovable, isInternal: isInternal))
+            foundDrives.append(Drive(name: name, url: url, isCameraCard: isCameraCard, isEmulatorCard: isEmulatorCard, cardType: finalCardType, isEjectable: isEjectable, isRemovable: isRemovable, isInternal: isInternal,
+                ejectSnapshot: try? EjectVolumeSnapshot(url), ejectConnection: ejectConnections.token(for: url)))
         }
         
         let mountedPaths = Set(paths.map { (try? ImportVolumes.identity($0)) ?? $0.path })
@@ -304,138 +329,216 @@ class DriveManager: NSObject, ObservableObject, UNUserNotificationCenterDelegate
     
     // MARK: - 2.5 Metadata Cleanup Logic
 
-    func eject(drive: Drive, clean: Bool = false, notify: Bool = true,
-               cleanupCards: [Drive]? = nil, completion: ((Bool, Int) -> Void)? = nil) {
-        if let warning = ImportVolumes.multiSourceEjectWarning(drive.url) {
-            operationFailed(ImportFailure(warning)); completion?(false, 0); return
+    nonisolated struct EjectSelection: Sendable {
+        let disk: DiskEjectSnapshot
+        let connections: [URL: UUID]
+        let connectionTokens: EjectConnectionTokens
+
+        func validate() throws {
+            try disk.validate()
+            try connectionTokens.validate(connections)
         }
-        let roots = cleanupCards ?? [drive]
-        // Obtain all permissions before reserving the disk or deleting anything.
+
+        func validateMembers() throws {
+            try disk.validateMembers()
+            try connectionTokens.validate(connections)
+        }
+    }
+
+    func prepareEject(_ drive: Drive) throws -> EjectSelection {
+        guard let source = drive.ejectSnapshot,
+              ejectConnections.token(for: source.url) == drive.ejectConnection else {
+            throw ImportFailure("The selected drive is no longer connected. Refresh List and try again.")
+        }
+        if let warning = ImportVolumes.multiSourceEjectWarning(source.url) { throw ImportFailure(warning) }
+        let disk = try DiskEjectSnapshot(source: source)
+        let connections = Dictionary(uniqueKeysWithValues: disk.members.map {
+            ($0.url, ejectConnections.token(for: $0.url))
+        })
+        return EjectSelection(disk: disk, connections: connections, connectionTokens: ejectConnections)
+    }
+
+    func eject(drive: Drive, clean: Bool, selection: EjectSelection? = nil) {
+        guard !isEjecting else { return }
+        do {
+            let approved = try selection ?? prepareEject(drive)
+            eject(approved, name: drive.name, cleanup: clean ? [approved.disk.source.url] : [], notify: true)
+        } catch { operationFailed(error, target: drive.ejectSnapshot) }
+    }
+
+    private func eject(_ selected: EjectSelection, name: String, cleanup: [URL], notify: Bool,
+                       completion: ((Bool, Int) -> Void)? = nil) {
+        let source = selected.disk.source
+        let urls = selected.disk.members.map(\.url)
+        do {
+            try selected.validate()
+            if let warning = ImportVolumes.multiSourceEjectWarning(source.url) { throw ImportFailure(warning) }
+            let queued = DroneImportManager.shared.pendingEjectImports(in: urls, excluding: source.url)
+            guard queued.isEmpty else {
+                throw ImportFailure("Finish the remaining imports from \(ListFormatter.localizedString(byJoining: queued)) before ejecting this disk.")
+            }
+        } catch {
+            operationFailed(error, target: source); completion?(false, 0); return
+        }
+        guard let reserved = DroneImportManager.shared.reserveManualEject(urls) else {
+            operationFailed(ImportFailure("Disk is busy importing or ejecting."), target: source); completion?(false, 0); return
+        }
+        ejectOperations += 1
+        ejectStatus = cleanup.isEmpty ? "Ejecting \(name)" : "Cleaning \(name)"
+        func release() {
+            ejectStatus = nil
+            ejectOperations -= 1
+            DroneImportManager.shared.finishManualEject(reserved)
+        }
         #if APP_STORE
         let accesses: [ScopedFolder]
-        do { accesses = clean ? try roots.map { try CardAccess.shared.require($0.url) } : [] }
-        catch { operationFailed(error); completion?(false, 0); return }
-        #endif
-        guard DroneImportManager.shared.reserveManualEject(drive.url) else {
-            #if APP_STORE
-            accesses.forEach { $0.close() }
-            #endif
-            operationFailed(ImportFailure("Disk is busy importing or ejecting.")); completion?(false, 0); return
+        do {
+            accesses = try cleanup.map { url in
+                try selected.validate()
+                return try CardAccess.shared.require(url)
+            }
+        } catch {
+            operationFailed(error, target: source); release(); completion?(false, 0); return
         }
-        let operationKey = ImportVolumes.physicalID(drive.url) ?? drive.url.path
-        let identities: [(URL, String)]
-        do { identities = try roots.map { ($0.url, try ImportVolumes.identity($0.url)) } }
+        #endif
+        do { try selected.validate() }
         catch {
             #if APP_STORE
             accesses.forEach { $0.close() }
             #endif
-            DroneImportManager.shared.finishManualEject(operationKey)
-            operationFailed(error); completion?(false, 0); return
+            operationFailed(error, target: source); release(); completion?(false, 0); return
         }
-        ejectOperations += 1
+        let releaseAccess: () -> Void = {
+            #if APP_STORE
+            accesses.forEach { $0.close() }
+            #endif
+        }
         DispatchQueue.global(qos: .userInitiated).async {
             var cleanedCount = 0
-            let releaseAccess: () -> Void = {
-                #if APP_STORE
-                accesses.forEach { $0.close() }
-                #endif
-            }
+            var failure: Error?
             do {
-                let validate: () throws -> Void = {
-                    for (root, expected) in identities {
-                        guard try ImportVolumes.identity(root) == expected,
-                              try ImportVolumes.root(root).standardizedFileURL == root.standardizedFileURL,
-                              (ImportVolumes.physicalID(root) ?? root.path) == operationKey else {
-                            throw ImportFailure("The mounted disk changed. Cleanup and eject stopped.")
+                try selected.validate()
+                for url in cleanup {
+                    cleanedCount += try MetadataCleaner.clean(url, validate: selected.validateMembers)
+                }
+            } catch { failure = error }
+            let outcome = (failure, cleanedCount)
+            DispatchQueue.main.async {
+                do {
+                    if let error = outcome.0 { throw error }
+                    try selected.validate()
+                    if let warning = ImportVolumes.multiSourceEjectWarning(source.url) { throw ImportFailure(warning) }
+                } catch {
+                    releaseAccess()
+                    self.operationFailed(error, target: source); release(); completion?(false, outcome.1); return
+                }
+                self.ejectStatus = "Ejecting \(name)"
+                FileManager.default.unmountVolume(at: source.url, options: [.allPartitionsAndEjectDisk, .withoutUI]) { error in
+                    DispatchQueue.main.async {
+                        releaseAccess()
+                        let failure: Error?
+                        do {
+                            if let error { throw error }
+                            try selected.disk.confirmUnmounted()
+                            failure = nil
+                        } catch { failure = error }
+                        if let failure {
+                            let body = "Could not eject \(name): \(failure.localizedDescription)"
+                            self.ejectIssue = Issue(message: body, target: source)
+                            LogManager.shared.log(body)
+                            if notify { self.sendNotification(title: "Could not eject \(name)", body: failure.localizedDescription) }
+                        } else {
+                            if self.ejectIssue?.target == source { self.ejectIssue = nil }
+                            DroneImportManager.shared.recordManualEject(source.url, volumeIDs: Set(selected.disk.members.compactMap(\.volumeID)))
+                            self.fetchDrives()
+                            let body = cleanup.isEmpty ? "Ejected \(name)." : "Removed \(outcome.1) metadata files and ejected \(name)."
+                            LogManager.shared.log(body)
+                            if notify { self.sendNotification(title: "Easy Eject", body: body) }
                         }
+                        release()
+                        completion?(failure == nil, outcome.1)
                     }
-                }
-                try validate()
-                if clean {
-                    for (root, _) in identities { cleanedCount += try MetadataCleaner.clean(root, validate: validate) }
-                }
-                try validate()
-                if let warning = ImportVolumes.multiSourceEjectWarning(drive.url) { throw ImportFailure(warning) }
-            } catch {
-                releaseAccess()
-                DispatchQueue.main.async {
-                    self.operationFailed(error)
-                    DroneImportManager.shared.finishManualEject(operationKey)
-                    self.ejectOperations -= 1
-                    completion?(false, cleanedCount)
-                }
-                return
-            }
-            FileManager.default.unmountVolume(at: drive.url, options: [.allPartitionsAndEjectDisk, .withoutUI]) { error in
-                releaseAccess()
-                DispatchQueue.main.async {
-                    DroneImportManager.shared.recordManualEject(drive.url, error: error)
-                    if let error {
-                        LogManager.shared.log("Could not eject \(drive.name): \(error.localizedDescription)")
-                        if notify { self.sendNotification(title: "Could not eject \(drive.name)", body: error.localizedDescription) }
-                    } else {
-                        self.fetchDrives()
-                        let body = clean ? "Removed \(cleanedCount) metadata files and ejected \(drive.name)." : "Ejected \(drive.name)."
-                        LogManager.shared.log(body)
-                        if notify { self.sendNotification(title: "Easy Eject", body: body) }
-                    }
-                    DroneImportManager.shared.finishManualEject(operationKey)
-                    self.ejectOperations -= 1
-                    completion?(error == nil, cleanedCount)
                 }
             }
         }
     }
 
-    private func operationFailed(_ error: Error) {
+    func operationFailed(_ error: Error, target: EjectVolumeSnapshot? = nil) {
         LogManager.shared.log(error.localizedDescription)
-        DroneImportManager.shared.recordOperationFailure(error)
+        ejectIssue = Issue(message: error.localizedDescription, target: target)
         sendNotification(title: "Drive needs attention", body: error.localizedDescription)
+    }
+
+    func dismissEjectIssue(_ id: UUID) {
+        if ejectIssue?.id == id { ejectIssue = nil }
     }
 
     func ejectAllCards(clean: Bool = false) {
         guard !isEjecting else { return }
-        let groups: [[Drive]]
-        #if APP_STORE
-        let preflightAccess: [ScopedFolder]
-        #endif
+        let groups: [(drive: Drive, selection: EjectSelection)]
         do {
-            let plan = try BulkEjectPolicy.plan(drives.map { drive in
+            let ids = try BulkEjectPolicy.plan(drives.map { drive in
                 .init(id: drive.id, disk: ImportVolumes.physicalID(drive.url),
                       isCard: drive.isCameraCard || drive.isEmulatorCard,
                       blocked: DroneImportManager.shared.blocksEject(drive.url))
             })
-            groups = plan.map { ids in drives.filter { ids.contains($0.id) } }
-            #if APP_STORE
-            preflightAccess = clean ? try groups.flatMap { $0 }.map { try CardAccess.shared.require($0.url) } : []
-            #endif
+            groups = try ids.map { group in
+                let rows = drives.filter { group.contains($0.id) }
+                guard let drive = rows.first else { throw ImportFailure("A selected card is no longer connected.") }
+                let approved = try prepareEject(drive)
+                guard Set(approved.disk.members) == Set(rows.compactMap(\.ejectSnapshot)),
+                      rows.allSatisfy({ ejectConnections.token(for: $0.url) == $0.ejectConnection }) else {
+                    throw ImportFailure("A card shares its disk with another mounted volume or the mounted cards changed. Review the volumes before ejecting.")
+                }
+                let queued = DroneImportManager.shared.pendingEjectImports(in: approved.disk.members.map(\.url), excluding: approved.disk.source.url)
+                guard queued.isEmpty else {
+                    throw ImportFailure("Finish the remaining imports from \(ListFormatter.localizedString(byJoining: queued)) before ejecting all cards.")
+                }
+                return (drive, approved)
+            }
         } catch { operationFailed(error); return }
         guard !groups.isEmpty else { return }
         bulkEjecting = true
+        #if APP_STORE
+        let preflightAccess: [ScopedFolder]
+        do {
+            preflightAccess = clean ? try groups.flatMap { group in
+                try group.selection.disk.members.map { member in
+                    try group.selection.validate()
+                    return try CardAccess.shared.require(member.url)
+                }
+            } : []
+        } catch {
+            bulkEjecting = false; operationFailed(error); return
+        }
+        #endif
         var ejected = 0
         var cleaned = 0
+        func finish() {
+            #if APP_STORE
+            preflightAccess.forEach { $0.close() }
+            #endif
+            bulkEjecting = false
+        }
         func next(_ index: Int) {
             guard index < groups.count else {
-                #if APP_STORE
-                preflightAccess.forEach { $0.close() }
-                #endif
-                bulkEjecting = false
+                finish()
                 let summary = "Ejected \(ejected) of \(groups.count) card disks. Removed \(cleaned) metadata files."
                 LogManager.shared.log(summary)
                 sendNotification(title: "Easy Eject", body: summary)
                 return
             }
             let group = groups[index]
-            eject(drive: group[0], clean: clean, notify: false, cleanupCards: group) { success, count in
+            eject(group.selection, name: group.drive.name, cleanup: clean ? group.selection.disk.members.map(\.url) : [], notify: false) { success, count in
                 if success { ejected += 1 }
                 cleaned += count
-                // Stop a batch on failure; never hide partial success.
-                if !success {
-                    #if APP_STORE
-                    preflightAccess.forEach { $0.close() }
-                    #endif
-                    self.bulkEjecting = false
-                    self.sendNotification(title: "Eject all stopped", body: "Ejected \(ejected) of \(groups.count) disks before an error. Review the import window or log.")
+                guard success else {
+                    finish()
+                    let summary = "Ejected \(ejected) of \(groups.count) card disks before the error on \(group.drive.name). Removed \(cleaned) metadata files."
+                    LogManager.shared.log(summary)
+                    self.ejectIssue = Issue(message: [summary, self.ejectIssue?.message]
+                        .compactMap { $0 }.joined(separator: "\n\n"), target: group.selection.disk.source)
+                    self.sendNotification(title: "Eject all stopped", body: summary)
                     return
                 }
                 next(index + 1)

@@ -22,6 +22,10 @@ run AirDropInboxTests Ejector/AirDropInboxCore.swift Tests/AirDropInboxTests.swi
 run StoreEjectPolicyTests -D APP_STORE Ejector/StoreEjectPolicy.swift Tests/StoreEjectPolicyTests.swift
 run GroupedUnmountTests Ejector/ImportVolumes.swift Tests/GroupedUnmountTests.swift
 run ImportCompletionNotificationTests Ejector/ImportCompletionNotification.swift Tests/ImportCompletionNotificationTests.swift
+quickshare=$(mktemp -d "$PWD/build/quick-share-fixtures.XXXXXX")
+RUNARG=$quickshare run QuickShareSelectionTests Ejector/MediaImportEngine.swift Ejector/ImportReceipt.swift Ejector/DroneProfile.swift Ejector/ImportDefaults.swift Ejector/ScopedFolder.swift Ejector/ImportVolumes.swift Ejector/EasyShare.swift Ejector/QuickShareImport.swift Tests/QuickShareSelectionTests.swift
+RUNARG=""
+rm -rf "$quickshare"
 run ImportDefaultsTests Ejector/ImportDefaults.swift Ejector/DroneProfile.swift Ejector/EasyShare.swift Ejector/MediaImportEngine.swift Tests/ImportDefaultsTests.swift
 products=build/DerivedData-Website/SourcePackages/artifacts/sparkle/Sparkle/Sparkle.xcframework/macos-arm64_x86_64
 run UpdateSafetyTests -F $products -Xlinker -rpath -Xlinker $PWD/$products -framework Sparkle Ejector/UpdateChannel.swift Tests/UpdateSafetyTests.swift

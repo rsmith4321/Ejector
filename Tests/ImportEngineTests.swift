@@ -54,6 +54,105 @@ import Darwin
             try check(!FileManager.default.fileExists(atPath: file.path), "reused verified copy permits explicitly enabled source removal")
             try check(result.hasSelectedMedia, "verified source deletion is an import-complete result")
         }
+        try test("preview estimates primary and backup independently without writing") { source, media, dest in
+            let backup = dest.deletingLastPathComponent().appendingPathComponent("backup")
+            try FileManager.default.createDirectory(at: backup, withIntermediateDirectories: true)
+            let clip = media.appendingPathComponent("clip.mp4")
+            try content.write(to: clip)
+            _ = try engine(source, media, dest, delete: false).run()
+            var planned = engine(source, media, dest, videosOnly: true)
+            planned.secondaryDestination = backup
+            try content.write(to: media.appendingPathComponent("skipped.HEIC"))
+            let preview = try planned.preview()
+            try check(preview.files == 1 && preview.newFiles == 1 && preview.reusedFiles == 0, "only fully verified destination pairs count as reuse")
+            try check(preview.requiredBytes == 0 && preview.secondaryRequiredBytes == Int64(content.count), "free space estimate follows each destination")
+            try check(preview.eligibleForRemoval == 1 && preview.skippedFiles == 1, "selected removal and skipped media counted")
+            try check(FileManager.default.contentsOfDirectory(atPath: backup.path).isEmpty, "preview wrote nothing")
+            let result = try planned.run(approvedPreview: preview)
+            try check(try Data(contentsOf: result.secondaryFolder!.appendingPathComponent("clip.mp4")) == content, "verified secondary copy")
+            try check(result.newFiles == 1 && result.reusedFiles == 0 && result.removedFiles == 1 && result.retainedFiles == 0, "receipt counts source files across destinations")
+            try check(!FileManager.default.fileExists(atPath: clip.path), "removed after both copies were verified")
+        }
+        try test("partial backup failure keeps originals and retry reuses the primary") { source, media, dest in
+            let backup = dest.deletingLastPathComponent().appendingPathComponent("backup")
+            try FileManager.default.createDirectory(at: backup, withIntermediateDirectories: true)
+            let clip = media.appendingPathComponent("clip.mp4")
+            try content.write(to: clip)
+            var planned = engine(source, media, dest, audit: { line in
+                if line.contains("Verified SHA256"), line.hasSuffix("clip.mp4"), line.contains(dest.path) {
+                    throw ImportFailure("Simulated interruption before backup")
+                }
+            })
+            planned.secondaryDestination = backup
+            try fails { _ = try planned.run() }
+            try check(try Data(contentsOf: clip) == content, "source survived partial destination verification")
+            var retry = engine(source, media, dest, delete: false)
+            retry.secondaryDestination = backup
+            let preview = try retry.preview()
+            try check(preview.requiredBytes == 0 && preview.secondaryRequiredBytes == Int64(content.count), "only missing backup needs storage")
+            _ = try retry.run(approvedPreview: preview)
+            let repeated = try retry.preview()
+            try check(repeated.reusedFiles == 1 && repeated.requiredBytes == 0 && repeated.secondaryRequiredBytes == 0, "both verified copies reused")
+        }
+        try test("partial removal reports actual counts and restores remaining originals") { source, media, dest in
+            let first = media.appendingPathComponent("first.mp4")
+            let second = media.appendingPathComponent("second.mp4")
+            try content.write(to: first)
+            try content.write(to: second)
+            var snapshots: [MediaImportEngine.Counts] = []
+            var planned = engine(source, media, dest)
+            planned.reportCounts = { counts in
+                snapshots.append(counts)
+                if counts.removedFiles == 1 { throw ImportFailure("Simulated receipt failure") }
+            }
+            try fails { _ = try planned.run() }
+            try check(snapshots.last?.newFiles == 2 && snapshots.last?.removedFiles == 1 && snapshots.last?.retainedFiles == 1,
+                      "receipt tracks completed verification and removal separately")
+            try check(!FileManager.default.fileExists(atPath: first.path), "committed removal reflected")
+            try check(try Data(contentsOf: second) == content, "remaining original restored")
+            try check(try !planned.hasInterruptedRemovals(), "staging cleared after rollback")
+        }
+        try test("a source file added or edited after preview requires approval again") { source, media, dest in
+            let clip = media.appendingPathComponent("clip.mp4")
+            let later = media.appendingPathComponent("later.mp4")
+            try content.write(to: clip)
+            let planned = engine(source, media, dest)
+            let preview = try planned.preview()
+            try content.write(to: later)
+            try fails { _ = try planned.run(approvedPreview: preview) }
+            try FileManager.default.removeItem(at: later)
+            try Data([1]).write(to: clip)
+            try fails { _ = try planned.run(approvedPreview: preview) }
+            try check(FileManager.default.contentsOfDirectory(atPath: dest.path).isEmpty, "changed plan wrote nothing")
+            try check(try Data(contentsOf: clip) == Data([1]), "changed source kept")
+        }
+        try test("copy only preserves recovered trash and regular originals") { source, media, dest in
+            let trash = source.appendingPathComponent(".Trashes/\(getuid())")
+            try FileManager.default.createDirectory(at: trash, withIntermediateDirectories: true)
+            let discarded = trash.appendingPathComponent("discarded.mp4")
+            let clip = media.appendingPathComponent("clip.mp4")
+            try content.write(to: discarded)
+            try content.write(to: clip)
+            var planned = engine(source, media, dest, trash: true)
+            let approval = try planned.preview()
+            try check(approval.eligibleForRemoval == 2, "profile would remove both originals")
+            planned.keepAllSources = true
+            let result = try planned.run(approvedPreview: approval)
+            try check(result.removedFiles == 0 && result.retainedFiles == 2, "copy only kept both sources")
+            try check(try Data(contentsOf: discarded) == content && Data(contentsOf: clip) == content, "both originals survived")
+            try check(try Data(contentsOf: result.folder.appendingPathComponent("Recovered Device Trash/discarded.mp4")) == content, "trash copy saved")
+        }
+        try test("overlapping recording and Trash recovery paths fail without modification") { source, _, dest in
+            let trash = source.appendingPathComponent(".Trashes/\(getuid())")
+            try FileManager.default.createDirectory(at: trash, withIntermediateDirectories: true)
+            let clip = trash.appendingPathComponent("clip.mp4")
+            try content.write(to: clip)
+            let planned = engine(source, trash, dest, trash: true)
+            try fails { _ = try planned.preview() }
+            try fails { _ = try planned.run() }
+            try check(try Data(contentsOf: clip) == content, "overlap retained original")
+            try check(FileManager.default.contentsOfDirectory(atPath: dest.path).isEmpty, "overlap wrote nothing")
+        }
         try test("device-index-only import stays connected for the next photo workflow") { source, media, dest in
             let index = media.appendingPathComponent("fileinfo_list.list")
             try content.write(to: index)
@@ -518,7 +617,11 @@ import Darwin
         try test("cleanup preserves trash, links, and user files inside __MACOSX") { source, media, dest in
             let mac = source.appendingPathComponent("__MACOSX"); try FileManager.default.createDirectory(at: mac, withIntermediateDirectories: true)
             try content.write(to: mac.appendingPathComponent("keep.mp4"))
-            try content.write(to: mac.appendingPathComponent("._junk"))
+            let appleDouble = Data([0, 5, 22, 7, 0, 2, 0, 0] + Array(repeating: 0, count: 17) + [1]
+                + [0, 0, 0, 2, 0, 0, 0, 38, 0, 0, 0, 0])
+            try appleDouble.write(to: mac.appendingPathComponent("._junk"))
+            let ordinary = mac.appendingPathComponent("._ordinary.mp4")
+            try content.write(to: ordinary)
             try content.write(to: source.appendingPathComponent(".DS_Store"))
             let trash = source.appendingPathComponent(".Trashes"); try FileManager.default.createDirectory(at: trash, withIntermediateDirectories: true)
             try content.write(to: trash.appendingPathComponent("._keep"))
@@ -527,6 +630,7 @@ import Darwin
             let count = try MetadataCleaner.clean(source, validate: {})
             try check(count == 2, "only metadata removed")
             try check(FileManager.default.fileExists(atPath: mac.appendingPathComponent("keep.mp4").path), "user files kept")
+            try check(Data(contentsOf: ordinary) == content, "ordinary files with AppleDouble-style names are kept")
             try check(FileManager.default.fileExists(atPath: trash.appendingPathComponent("._keep").path), "trash kept")
             try check(FileManager.default.fileExists(atPath: dest.appendingPathComponent("._outside").path), "link target kept")
         }

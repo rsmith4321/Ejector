@@ -222,6 +222,58 @@ import CoreGraphics
             check(fm.fileExists(atPath: a.path), "AirDrop stays in Downloads")
         }
 
+        print("9. Earlier action only processes AirDrops and ignores cancelled scans")
+        do {
+            let (dl, dest) = fresh("earlier-filter")
+            let air = dl.appendingPathComponent("air.heic"); makeHEIC(air); tag(air, agent: "sharingd"); age(air)
+            let web = dl.appendingPathComponent("web.heic"); makeHEIC(web); tag(web, agent: "Safari"); age(web)
+            let o = AirDropInbox.Options(watchFolder: dl, destination: dest, originals: .keepBeside,
+                                         convertOtherHEIC: true, since: Date().addingTimeInterval(60))
+            let p = AirDropInbox.Processor()
+            check(p.scan(o).earlier == 1, "counts just the earlier AirDrop even when other HEIC conversion is on")
+            let invalid = AirDropInbox.ScanAuthorization()
+            invalid.invalidate()
+            check(p.scan(o, processEarlier: true, probe: true, authorization: invalid).entries.isEmpty,
+                  "a scan from a previous configuration does not process any files")
+            check(!fm.fileExists(atPath: dest.path), "an invalidated probe does not create the destination")
+            check(run(p, o, processEarlier: true).entries.count == 1 && isJPEG(dest.appendingPathComponent("air.jpg")),
+                  "manual earlier action converts the AirDrop")
+            check(fm.fileExists(atPath: web.path) && !fm.fileExists(atPath: dl.appendingPathComponent("web.jpg").path),
+                  "manual earlier action leaves Safari HEIC untouched")
+        }
+
+        print("10. Conversion can stop before publishing its JPEG")
+        do {
+            let (dl, dest) = fresh("conversion-invalidation")
+            try! fm.createDirectory(at: dest, withIntermediateDirectories: true)
+            let air = dl.appendingPathComponent("air.heic"); makeHEIC(air)
+            let jpg = dest.appendingPathComponent("air.jpg")
+            var checks = 0
+            let result = AirDropInbox.Processor().convert(air, to: jpg, quality: 0.95) {
+                checks += 1
+                return checks == 1
+            }
+            if case .cancelled = result {} else { check(false, "changed settings cancel publication") }
+            check(!fm.fileExists(atPath: jpg.path) && fm.fileExists(atPath: air.path),
+                  "JPEG stays unpublished and original stays in place")
+        }
+
+        print("11. Retry handles an explicitly selected failed conversion")
+        do {
+            let (dl, _) = fresh("retry")
+            let file = dl.appendingPathComponent("retry.heic")
+            makeHEIC(file); tag(file, agent: "sharingd"); age(file)
+            AirDropInbox.FileTags.set(AirDropInbox.FileTags.handled, "convert-failed", file)
+            let o = AirDropInbox.Options(watchFolder: dl, destination: nil, originals: .keepBeside)
+            let p = AirDropInbox.Processor()
+            check(p.scan(o).entries.isEmpty && AirDropInbox.Processor.canRetry(file, o),
+                  "ordinary scan ignores the failed file but it is eligible for explicit retry")
+            let attempt = p.retry(file, o, authorization: AirDropInbox.ScanAuthorization())
+            check(attempt.entries.first?.kind == .converted && isJPEG(dl.appendingPathComponent("retry.jpg")),
+                  "a user-requested retry converts the original")
+            check(!AirDropInbox.Processor.canRetry(file, o), "converted original is no longer eligible")
+        }
+
         // Clean up: take our test originals back out of the Trash, then remove the temp folder.
         for u in trashed { try? fm.moveItem(at: u, to: root.appendingPathComponent("restored-\(UUID().uuidString)")) }
         try? fm.removeItem(at: root)
